@@ -26,8 +26,18 @@ const terminal = (state: string) => ["succeeded", "failed", "cancelled", "unknow
 const observationTasks = new Set(['node.inspect', 'workload.inspect', 'gateway.inspect', 'registry.inspect', 'instance.recovery.inspect']);
 const unstartedObservationLease = "state='unknown' AND resolved_at='' AND capability='operations.managed.v1' AND phase='accepted' AND event_sequence=0 AND code='execution_unknown'";
 
+function systemdObservation(payload: Extract<PrivilegedPayload, {kind: 'managed'}>) {
+  const { actions, capabilities, target } = payload.job, action = actions[0];
+  if (actions.length === 1 && action?.kind === 'systemd_probe' && capabilities.length === 1 && capabilities[0] === 'systemd.probe'
+    && typeof action.preflightID === 'string' && action.preflightID && action.preflightID === target.preflight_id
+    && typeof action.unit === 'string' && action.unit === target.config?.unit
+    && typeof action.releaseDirectory === 'string' && action.releaseDirectory === target.config?.release_directory)
+    return action;
+}
+
 function readOnlyManagedTask(payload: PrivilegedPayload): boolean {
   if (payload.kind !== 'managed') return false;
+  if (systemdObservation(payload)) return true;
   const operation = payload.operation_payload;
   return (operation?.operation === 'inspect' || operation?.operation === 'logs')
     && String(operation.resource.config.task ?? '').endsWith('.' + operation.operation);
@@ -42,15 +52,22 @@ function readOnlyManagedObservation(job: Row, deps: Dependencies): boolean {
     if (payload.kind !== 'managed' || sha256(canonicalJSON(payload)) !== job.payload_sha256) return false;
     const operation = payload.operation_payload, action = payload.job.actions[0];
     const parent = deps.db.get<Row>("SELECT * FROM agent_jobs WHERE id=? AND agent_id=? AND execution_principal='privileged_executor' AND state='unknown'", job.id, job.agent_id);
-    return payload.job.id === job.id && payload.job.agent_id === job.agent_id && payload.job.actions.length === 1
-      && action?.kind === 'operations' && action.domain === 'platform'
+    if (payload.job.id !== job.id || payload.job.agent_id !== job.agent_id || payload.job.actions.length !== 1 || !parent
+      || canonicalJSON(JSON.parse(parent.actions_json)) !== canonicalJSON(payload.job.actions)
+      || canonicalJSON(JSON.parse(parent.target_json)) !== canonicalJSON(payload.job.target)) return false;
+    const preflight = systemdObservation(payload);
+    if (preflight) {
+      return parent.deployment_id === 'preflight:' + preflight.preflightID && !!deps.db.get(`SELECT 1
+        FROM service_target_preflights p JOIN service_targets t ON t.id=p.target_id
+        WHERE p.id=? AND p.job_id=? AND p.agent_id=? AND p.operation_id=? AND p.target_revision=? AND t.machine_id=?`,
+        preflight.preflightID, job.id, job.agent_id, parent.operation_id, preflight.targetRevision, job.machine_id);
+    }
+    return action?.kind === 'operations' && action.domain === 'platform'
       && !!operation && operation.operation === 'inspect' && operation.operation_id === action.operation_id
       && operation.resource.kind === 'platform' && operation.resource.agent_id === job.agent_id
       && payload.job.target.operations_resource_id === operation.resource.id
       && observationTasks.has(operation.resource.config.task)
-      && !!parent && parent.operation_id === operation.operation_id
-      && canonicalJSON(JSON.parse(parent.actions_json)) === canonicalJSON(payload.job.actions)
-      && canonicalJSON(JSON.parse(parent.target_json)) === canonicalJSON(payload.job.target);
+      && parent.operation_id === operation.operation_id;
   } catch { return false; }
 }
 const plus = (at: Date, seconds: number) => new Date(at.getTime() + seconds * 1000).toISOString();

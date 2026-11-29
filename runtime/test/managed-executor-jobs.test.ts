@@ -245,6 +245,32 @@ test('a signed read-only job obtains a permit while an unrelated unknown mutatio
   assert.throws(()=>f.enqueue(),/privileged_execution_pending/);
  } finally { f.close(); }
 });
+test('the center releases only an expired fixed preflight matching its original source',()=>{
+ for(const mismatch of [false,true]) {
+  const f=fixture();
+  try {
+   f.db.exec(`CREATE TABLE service_targets(id TEXT PRIMARY KEY,machine_id TEXT,config_json TEXT);
+      CREATE TABLE service_target_preflights(id TEXT PRIMARY KEY,target_id TEXT,agent_id TEXT,operation_id TEXT,job_id TEXT,target_revision TEXT)`);
+   const preflightID=randomBytes(16).toString('hex'),operationID=randomBytes(16).toString('hex');
+   const config={unit:'qa.service',release_directory:'/opt/qa'};
+   f.db.run('INSERT INTO service_targets VALUES(?,?,?)','target','host',JSON.stringify(config));
+   f.db.run('INSERT INTO service_target_preflights VALUES(?,?,?,?,?,?)',preflightID,'target','agent-host',operationID,'','revision');
+   const job=f.jobs.enqueue({agentID:'agent-host',deploymentID:'preflight:'+preflightID,operationID,
+     actions:[{kind:'systemd_probe',unit:config.unit,releaseDirectory:config.release_directory,preflightID,targetRevision:'revision'}],
+     capabilities:['systemd.probe'],target:{config,actor:'admin',preflight_id:preflightID},readOnlyObservation:true});
+   f.db.run('UPDATE service_target_preflights SET job_id=? WHERE id=?',job.id,preflightID);
+   const claim=f.request('jobs/claim',{}).invoke((e,v)=>f.store.claim(e,v));
+   assert.equal(planClaims(verifyJWS(claim.job.plan,f.store.centerPublicKey,f.store.centerKeyID)).job_id,job.id);
+   if(mismatch)f.db.run("UPDATE service_target_preflights SET target_revision='different' WHERE id=?",preflightID);
+   f.advance(46);
+   f.store.sweep();
+   const result=f.store.get(job.id);
+   assert.equal(result.state,'unknown');
+   assert.equal(result.resolution_reason,mismatch?'':'read_only_observation_never_started');
+   assert.equal(f.jobs.get(job.id).state,'unknown');
+  } finally { f.close(); }
+ }
+});
 for(const task of ['node.inspect','workload.inspect','gateway.inspect','registry.inspect','instance.recovery.inspect'])test('signed reconciliation releases an interrupted '+task+' without replaying or inventing health',()=>{
  const f=fixture();try{
   const old=flow(f,task);old.permit();f.advance(46);f.store.sweep();f.heartbeat();
