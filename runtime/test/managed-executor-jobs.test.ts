@@ -63,8 +63,8 @@ function fixture() {
   const ops=registerOperations(deps,{jobs,credentials,definitions:[backupDefinition]});
   const schedules=registerOperationSchedules(deps,ops);
   connectManagedExecutorJobs(deps,{jobs,executors:store,artifacts:{directory:'/not-used'} as any,resolvePlatform:resolve});
-  const enqueue=()=>{const operation=randomBytes(16).toString('hex'),resource=randomBytes(16).toString('hex');
-    const job=jobs.enqueue({agentID:'agent-host',deploymentID:'platform-'+resource,operationID:operation,actions:[{kind:'operations',domain:'platform',operation_id:operation}],capabilities:['operations.platform'],target:{operations_resource_id:resource}});
+  const enqueue=(readOnlyObservation=false)=>{const operation=randomBytes(16).toString('hex'),resource=randomBytes(16).toString('hex');
+    const job=jobs.enqueue({agentID:'agent-host',deploymentID:'platform-'+resource,operationID:operation,actions:[{kind:'operations',domain:'platform',operation_id:operation}],capabilities:['operations.platform'],target:{operations_resource_id:resource},readOnlyObservation});
     payloads.set(operation,{version:1,operation_id:operation,operation:'inspect',resource:{id:resource,kind:'platform',name:'QA',agent_id:'agent-host',revision:1,config:{task:'node.inspect',cluster_id:resource},created_at:clock.toISOString(),updated_at:clock.toISOString()},input:{}});
     db.run('INSERT INTO ops_platform_runs VALUES(?,?,?)',operation,job.id,'admin');return job;
   };
@@ -155,8 +155,8 @@ test('revoked scheduled backup is cancelled before being claimed',()=>{
   }finally{f.close();}
 });
 
-function flow(f:ReturnType<typeof fixture>,task?:string){
- const job=f.enqueue();
+function flow(f:ReturnType<typeof fixture>,task?:string,readOnlyObservation=false){
+ const job=f.enqueue(readOnlyObservation);
  if(task){const payload=f.payloads.get(job.operation_id);payload.resource.config.task=task;payload.operation=task.endsWith('.inspect')?'inspect':'apply';}
  const claim=f.request('jobs/claim',{}).invoke((e,v)=>f.store.claim(e,v)),plan=planClaims(verifyJWS(claim.job.plan,f.store.centerPublicKey,f.store.centerKeyID));
  const permit=()=>f.request('jobs/'+job.id+'/start-permits',{lease_id:plan.lease_id,step_id:'managed.execute',executor_nonce:randomBytes(24).toString('base64url')}).invoke((e,v)=>f.store.startPermit(e,job.id,v));
@@ -174,7 +174,77 @@ test('signed domain work retains original lineage and ordinary control cannot re
 });
 test('a changed source approval blocks an online permit before any side effect',()=>{const f=fixture();try{const x=flow(f);f.change();assert.throws(x.permit,/revision_changed/);assert.equal(f.db.all('SELECT * FROM privileged_start_permits').length,0);}finally{f.close();}});
 test('domain receipt faults roll back both principals and preserve a retryable acknowledgement',()=>{const f=fixture();try{const x=flow(f);x.permit();x.phases();f.db.exec("CREATE TRIGGER fail_parent BEFORE UPDATE OF receipt_json ON agent_jobs BEGIN SELECT RAISE(ABORT,'parent_receipt_failure');END");assert.throws(x.result,/parent_receipt_failure/);assert.equal(f.store.get(x.job.id).state,'running');assert.equal(f.jobs.get(x.job.id).state,'verifying');f.db.exec('DROP TRIGGER fail_parent');x.result();assert.equal(f.jobs.get(x.job.id).state,'succeeded');}finally{f.close();}});
-test('lease loss preserves unknown fences without replaying through ordinary control',()=>{const f=fixture();try{const x=flow(f);f.advance(46);f.store.sweep();assert.equal(f.jobs.get(x.job.id).state,'unknown');assert.equal(f.store.get(x.job.id).state,'unknown');assert.equal(f.request('jobs/claim',{}).invoke((e,v)=>f.store.claim(e,v)).job,null);assert.equal(f.jobs.claim('agent-host',['operations.platform']),null);}finally{f.close();}});
+test('lease loss preserves unknown fences without replaying through ordinary control',()=>{const f=fixture();try{const x=flow(f,'workload.apply');f.advance(46);f.store.sweep();assert.equal(f.jobs.get(x.job.id).state,'unknown');assert.equal(f.store.get(x.job.id).state,'unknown');assert.equal(f.store.get(x.job.id).resolved_at,'');assert.equal(f.request('jobs/claim',{}).invoke((e,v)=>f.store.claim(e,v)).job,null);assert.equal(f.jobs.claim('agent-host',['operations.platform']),null);}finally{f.close();}});
+test('the center releases a never-started observation without a worker acknowledgement',()=>{
+ const f=fixture();
+ try {
+  const expired=flow(f,'workload.inspect');
+  f.advance(46);
+  f.store.sweep();
+  const original=f.jobs.get(expired.job.id).receipt;
+  const resolved=f.store.get(expired.job.id);
+  assert.equal(resolved.state,'unknown');
+  assert.equal(resolved.resolved_by,'system');
+  assert.equal(resolved.resolution_reason,'read_only_observation_never_started');
+  const task=f.db.get<{state:string;resolved_at:string}>('SELECT state,resolved_at FROM task_runs WHERE id=?',expired.job.id);
+  assert.equal(task?.state,'unknown');
+  assert.equal(task?.resolved_at,resolved.resolved_at);
+  assert.throws(expired.permit,/execution_not_active/);
+  assert.equal(f.db.get('SELECT 1 FROM privileged_start_permits WHERE job_id=?',expired.job.id),undefined);
+
+  f.store.sweep();
+  assert.deepEqual(f.jobs.get(expired.job.id).receipt,original);
+  assert.equal(f.db.get<{n:number}>("SELECT count(*) AS n FROM privileged_audit WHERE job_id=? AND event='read_only_observation_reconciled'",expired.job.id)?.n,1);
+
+  f.heartbeat();
+  const next=flow(f,'workload.inspect');
+  next.permit();next.phases();next.result();
+  assert.equal(f.jobs.get(next.job.id).state,'succeeded');
+ } finally { f.close(); }
+});
+test('a restarted center releases an existing unpermitted observation while preserving a started one',()=>{
+ const f=fixture();
+ let restarted:PrivilegedExecutorStore|undefined;
+ try {
+  const noPermit=flow(f,'registry.inspect');
+  f.advance(46);
+  // The previous center had expired the lease before this version was loaded.
+  f.db.run("UPDATE privileged_jobs SET state='unknown',code='execution_unknown' WHERE id=?",noPermit.job.id);
+  f.store.managed?.sync(f.db.get('SELECT * FROM privileged_jobs WHERE id=?',noPermit.job.id)!);
+  assert.equal(f.jobs.get(noPermit.job.id).state,'unknown');
+  const original=f.jobs.get(noPermit.job.id).receipt;
+  f.store.close();
+  restarted=new PrivilegedExecutorStore(f.deps,{dataDir:'/unused'});
+  restarted.managed=f.store.managed;
+  restarted.sweep();
+  assert.equal(restarted.get(noPermit.job.id).resolution_reason,'read_only_observation_never_started');
+  assert.deepEqual(f.jobs.get(noPermit.job.id).receipt,original);
+
+  f.heartbeat();
+  const permitted=flow(f,'gateway.inspect');
+  permitted.permit();
+  f.advance(46);
+  restarted.sweep();
+  assert.equal(restarted.get(permitted.job.id).state,'unknown');
+  assert.equal(restarted.get(permitted.job.id).resolved_at,'');
+ } finally { restarted?.close();f.close(); }
+});
+test('a signed read-only job obtains a permit while an unrelated unknown mutation still fences writes',()=>{
+ const f=fixture();
+ try {
+  const mutation=flow(f,'workload.apply');
+  mutation.permit();
+  f.advance(46);
+  f.store.sweep();
+  f.heartbeat();
+  assert.throws(()=>f.enqueue(),/privileged_execution_pending/);
+  const observation=flow(f,'workload.inspect',true);
+  observation.permit();observation.phases();observation.result();
+  assert.equal(f.jobs.get(observation.job.id).state,'succeeded');
+  assert.equal(f.store.get(mutation.job.id).resolved_at,'');
+  assert.throws(()=>f.enqueue(),/privileged_execution_pending/);
+ } finally { f.close(); }
+});
 for(const task of ['node.inspect','workload.inspect','gateway.inspect','registry.inspect','instance.recovery.inspect'])test('signed reconciliation releases an interrupted '+task+' without replaying or inventing health',()=>{
  const f=fixture();try{
   const old=flow(f,task);old.permit();f.advance(46);f.store.sweep();f.heartbeat();
@@ -252,13 +322,13 @@ test('a busy execution lane defers queued managed work instead of cancelling it'
 });
 test('managed admission preserves manual privilege and unresolved result fences',()=>{
  for(const mode of ['manual','unknown','mismatch']){const f=fixture();try{
-  if(mode==='manual')f.apply();else{const old=flow(f);if(mode==='unknown'){f.advance(46);f.store.sweep();f.heartbeat()}else f.db.run("UPDATE privileged_jobs SET task_run_id='other' WHERE id=?",old.job.id)}
+  if(mode==='manual')f.apply();else{const old=flow(f,'workload.apply');if(mode==='unknown'){f.advance(46);f.store.sweep();f.heartbeat()}else f.db.run("UPDATE privileged_jobs SET task_run_id='other' WHERE id=?",old.job.id)}
   assert.throws(()=>f.enqueue(),/privileged_execution_pending/);
  }finally{f.close()}}
 });
 test('human reconciliation preserves both unknown histories and permits a new signed managed job',()=>{
  const f=fixture();try{
-  const old=flow(f);f.advance(46);f.store.sweep();const receipt=f.jobs.get(old.job.id).receipt;
+  const old=flow(f,'workload.apply');f.advance(46);f.store.sweep();const receipt=f.jobs.get(old.job.id).receipt;
   assert.equal(f.store.resolve(old.job.id,'admin','Verified the worker ended').state,'unknown');f.heartbeat();
   assert.doesNotThrow(()=>f.makePlan());
   const next=f.enqueue(),claim=f.request('jobs/claim',{}).invoke((e,v)=>f.store.claim(e,v));
