@@ -506,6 +506,16 @@ export class PrivilegedExecutorStore {
     v.interpreter_profiles.forEach((p: unknown) => { const profile = object(p, ["runtime", "sha256"]); if (!["shell", "node"].includes(profile.runtime)) fail(400, "invalid_runtime"); validate(() => digest(profile.sha256)); });
     if (new Set(v.account_profiles.map((p: ExecutorAccount) => p.name)).size !== v.account_profiles.length || new Set(v.interpreter_profiles.map((p: Row) => p.runtime)).size !== v.interpreter_profiles.length) fail(400, "duplicate_profiles");
     const policy = this.policy(executor.machine_id);
+    // SSH one-shots refresh policy but the resident helper owns collection.
+    if(v.application_observation===undefined&&executor.observation_enc&&v.policy_generation===policy.generation&&capabilities.includes('operations.managed.v1')){
+      try{
+        const previous=parseStrictJSON(this.deps.decrypt(executor.observation_enc));
+        const observation=previous.application_observation;
+        const age=this.deps.now().getTime()-Date.parse(observation?.attempted_at??'');
+        if(observation&&age>=0&&age<120000&&['boot_id','activation_id','version','policy_generation'].every(key=>v[key]===previous[key]))
+          v.application_observation=observation;
+      }catch{/* Wait for the next resident observation. */}
+    }
     this.deps.db.run("UPDATE privileged_executors SET last_seen=?,observation_enc=? WHERE id=?", this.now(), this.deps.encrypt(canonicalJSON({ ...v, capabilities })), executor.id);
     const iat = Math.floor(this.deps.now().getTime() / 1000), authorized = JSON.parse(policy.capabilities_json);
     const claims = { version: 1, purpose: "policy", center_instance_id: this.centerInstanceID, executor_id: executor.id, machine_id: executor.machine_id, agent_id: executor.agent_id, install_generation: executor.install_generation, policy_generation: policy.generation, capabilities: authorized, iat, exp: iat + 60 };

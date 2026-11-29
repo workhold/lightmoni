@@ -21,7 +21,7 @@ let browser;try{browser=await chromium.launch({headless:true})}catch{browser=awa
 const page=await browser.newPage({viewport:{width:1440,height:1000},reducedMotion:'reduce'}),pageErrors=[];page.on('pageerror',error=>pageErrors.push(error.stack??error.message));
 await page.route('**/api/v1/**',async route=>{
  const request=route.request(),path=new URL(request.url()).pathname.replace(/^\/api\/v1/,''),method=request.method();
- if(path==='/ops/private-registry/images/query'&&method==='POST'){queries.push(request.postDataJSON());return route.fulfill({json:{id:'run-images',resource_id:'registry',resource_revision:1,agent_id:'agent-a',action:'inspect',state:'succeeded',result:{repositories:['ebookn/ebookn'],usage_complete:true},created_at:now,updated_at:now}})}
+ if(path==='/ops/private-registry/images/browse'&&method==='POST'){queries.push(request.postDataJSON());return route.fulfill({json:{snapshot:{observed_at:now,stale:false,result:{repositories:['ebookn/ebookn'],usage_complete:true}},run:null,error:''}})}
  if(method!=='GET'){mutations.push(path);return route.fulfill({status:500,json:{error:'unexpected mutation'}})}
  if(path==='/ops/private-registry'){registryReads++;return route.fulfill({json:registry})}
  if(path==='/ops/overview')return route.fulfill({json:overview});

@@ -54,12 +54,10 @@ export default function PrivateRegistryPage({view='all'}:{view?:'all'|'images'|'
   const load = useCallback(async (quiet = false) => {
     if (!quiet) setLoading(true);
     try {
-      const [registry, all] = await Promise.all([
-        api<Spec>("/ops/private-registry"),
-        api<Overview>("/ops/overview"),
+      await Promise.all([
+        api<Spec>("/ops/private-registry").then(setData).finally(()=>setLoading(false)),
+        api<Overview>("/ops/overview").then(setOverview),
       ]);
-      setData(registry);
-      setOverview(all);
       if (!quiet) setError("");
     } catch (e) {
       setError(errorText(e));

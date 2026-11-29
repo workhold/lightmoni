@@ -1,5 +1,5 @@
 import {activeRegistryCleanup} from './registry-usage.js';
-import {queueRegistryContent} from './registry-content.js';
+import {browseRegistryContent,indexRegistryBrowse,queueRegistryContent} from './registry-content.js';
 import { fail } from "../shared/http.js";
 import { HTTPError } from "../shared/http.js";
 import type { Handler } from "../shared/types.js";
@@ -27,6 +27,7 @@ export function createPrivateRegistryController(
   workloads: DomainController,
 ) {
   const db = store.deps.db;
+  indexRegistryBrowse(store);
   const settings = () =>
     db.get<Row>("SELECT * FROM ops_private_registry_settings WHERE id=1")!;
   const revision = (supplied: any, actual: number) => {
@@ -318,6 +319,9 @@ export function createPrivateRegistryController(
         ctx.res.setHeader("Cache-Control", "no-store");
         ctx.json(queueRegistryContent(store, safeObject(await ctx.body()), ctx.user.id, cleanup), 202);
       }));
+    r.post(base + "/images/browse", safe(async ctx => {
+      ctx.json(browseRegistryContent(store, safeObject(await ctx.body()), ctx.user.id));
+    }));
     r.get(
       base,
       safe((ctx) => ctx.json(overview())),
@@ -350,13 +354,23 @@ export function createPrivateRegistryController(
   const tick = async () => {
     const key = systemApplicationID(store, "registry");
     if (!key) return;
-    for (const d of store.get(key, "application").spec.deployments) {
+    const app=store.get(key, "application");
+    for (const d of app.spec.deployments) {
       const c = store.get(d.cluster_id, "cluster");
       if (
         d.registry_cache_enabled !== (c.spec.image_cache?.enabled === true) ||
         c.status.image_cache?.state === "pending"
       )
         await syncClusterCache(c, c.authorized_by);
+    }
+    if(activeRegistryCleanup(db)||!store.authorized(app.authorized_by))return;
+    for(const d of app.spec.deployments) {
+      if(!app.status.deployments?.[d.cluster_id]?.applied_revision)continue;
+      try{
+        browseRegistryContent(store,{cluster_id:d.cluster_id},app.authorized_by);
+      }catch(e){
+        if(!(e instanceof HTTPError))throw e;
+      }
     }
   };
   return {

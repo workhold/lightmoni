@@ -4,6 +4,9 @@ import {DB} from '../src/shared/sqlite.js';
 import {bindApplicationRows,applicationObservation} from '../src/shared/application-observation.js';
 import {flushObservationBatches,observationDiagnostic,saveObservationBatch} from '../src/privileged-executor/observation.js';
 import {sdkTelemetryQueries,websiteTelemetryQueries} from '../src/ops/telemetry-queries.js';
+import {registerObservability} from '../src/ops/observability.js';
+import {APPLICATION_LOGS,APPLICATION_METRICS} from '../src/shared/application-observation.js';
+import type {Handler,QueryRequest} from '../src/shared/types.js';
 import {Executor} from '../src/server/query.js';
 function fixture(t:any){
  const db=new DB(':memory:');t.after(()=>db.close());
@@ -51,4 +54,41 @@ test('SDK and website queries pass the real read-only AST and retain fixed ident
  assert(result.results.every(r=>r.status==='empty'),JSON.stringify(result.results));assert.equal(executed.length,4);
  assert.match(sdk.queries[0].sql,/lightmoni.application_id/);assert.match(sdk.queries[0].sql,/instance_id='instance'/);assert.doesNotMatch(sdk.queries[1].sql,/FROM `log_lightmoni_application`/);
  assert.match(queries[3].sql,/website_id.*site/);
+});
+
+test('application monitoring sections query only their own data and keep the legacy contract',async()=>{
+ const routes=new Map<string,Handler>(),requests:QueryRequest[]=[];
+ const tables=[
+  {name:APPLICATION_METRICS,system:true,kind:'metric',metric_type:'gauge'},
+  {name:APPLICATION_LOGS,system:true,kind:'log'},
+  {name:'log_business',system:false,kind:'log'},
+ ];
+ const deps={
+  db:{exec:()=>{}},now:()=>new Date(),cat:{list:async()=>tables},
+  router:{get:(path:string,handler:Handler)=>routes.set(path,handler),post:()=>{}},
+  query:async(req:QueryRequest)=>{
+   requests.push(req);
+   return {results:req.queries.map(({refId})=>({refId,status:'success',frames:[{columns:[{name:'value',type:'Float64'}],rows:[[12]],meta:{test:true}}]}))};
+  },
+ };
+ registerObservability(deps as any,{get:()=>({id:'app-a'}),list:()=>[]} as any,handler=>handler,{} as any);
+ const run=async(section?:string)=>{
+  let body:any;
+  const url=new URL('http://test/?cluster_id=cluster-a&deployment_id=instance-a&container_id=abc&machine_id=host-a');
+  if(section)url.searchParams.set('section',section);
+  await routes.get('/api/v1/ops/resources/:id/telemetry')!({url,params:{id:'app-a'},json:(value:any)=>body=value} as any);
+  return body;
+ };
+ const active=await run('load');
+ assert.deepEqual(Object.keys(active.results),['load']);
+ assert.deepEqual(active.results.load.rows,[{value:12}]);
+ assert.equal(active.results.load.frames[0].rows,undefined);
+ assert.deepEqual(active.results.load.frames[0].meta,{test:true});
+ assert.match(requests[0].queries[0].sql,/application_id.*app-a.*machine_id.*host-a.*cluster_id.*cluster-a.*deployment_id.*instance-a.*container_id.*abc/);
+ for(const [section,ref] of [['logs','logs'],['web','web'],['sdk','sdk_logs']])
+  assert.deepEqual(Object.keys((await run(section)).results),[ref]);
+ const legacy=await run();
+ assert.deepEqual(Object.keys(legacy.results),['load','logs','web','sdk_logs']);
+ assert.deepEqual(legacy.results.load.frames[0].rows,[[12]]);
+ await assert.rejects(run('unknown'),/invalid_observation_section/);
 });
