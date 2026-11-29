@@ -24,6 +24,14 @@ import { supportsSSHOnce, validateSSHOnceCommands, type SSHOnceCommand } from '.
 type Row = Record<string, any>;
 const terminal = (state: string) => ["succeeded", "failed", "cancelled", "unknown"].includes(state);
 const observationTasks = new Set(['node.inspect', 'workload.inspect', 'gateway.inspect', 'registry.inspect', 'instance.recovery.inspect']);
+const unstartedObservationLease = "state='unknown' AND resolved_at='' AND capability='operations.managed.v1' AND phase='accepted' AND event_sequence=0 AND code='execution_unknown'";
+
+function readOnlyManagedTask(payload: PrivilegedPayload): boolean {
+  if (payload.kind !== 'managed') return false;
+  const operation = payload.operation_payload;
+  return (operation?.operation === 'inspect' || operation?.operation === 'logs')
+    && String(operation.resource.config.task ?? '').endsWith('.' + operation.operation);
+}
 
 /** Frozen, single-action observations may be replaced with a fresh observation;
  * an unknown mutation must still be reviewed instead of replayed. */
@@ -116,6 +124,7 @@ export class PrivilegedExecutorStore {
       CREATE INDEX IF NOT EXISTS privileged_jobs_queued_expiry ON privileged_jobs(expires_at,id) WHERE state='queued';
       CREATE INDEX IF NOT EXISTS privileged_jobs_lease_expiry ON privileged_jobs(lease_expires_at,id) WHERE state='running';
       CREATE INDEX IF NOT EXISTS privileged_jobs_pending_maintenance ON privileged_jobs(state,agent_id,machine_id) WHERE ${PRIVILEGED_JOBS_PENDING_MAINTENANCE};
+      CREATE INDEX IF NOT EXISTS privileged_jobs_unstarted_observation ON privileged_jobs(id) WHERE ${unstartedObservationLease};
       CREATE TABLE IF NOT EXISTS privileged_start_permits(job_id TEXT NOT NULL,step_id TEXT NOT NULL,executor_nonce TEXT NOT NULL,permit_id TEXT NOT NULL UNIQUE,permit_jws TEXT NOT NULL,created_at TEXT NOT NULL,PRIMARY KEY(job_id,step_id),UNIQUE(job_id,executor_nonce));
       CREATE TABLE IF NOT EXISTS privileged_request_nonces(executor_id TEXT NOT NULL,request_id TEXT NOT NULL,request_sha256 TEXT NOT NULL,response_enc TEXT NOT NULL,created_at TEXT NOT NULL,PRIMARY KEY(executor_id,request_id));
       CREATE TABLE IF NOT EXISTS privileged_audit(id TEXT PRIMARY KEY,machine_id TEXT NOT NULL,job_id TEXT NOT NULL DEFAULT '',actor_id TEXT NOT NULL,event TEXT NOT NULL,created_at TEXT NOT NULL,detail_json TEXT NOT NULL DEFAULT '{}');
@@ -156,8 +165,7 @@ export class PrivilegedExecutorStore {
   /** Inspect/logs platform tasks observe without mutating the host. */
   private readOnlyObservation(job: Row): boolean {
     try {
-      const payload = parseStrictJSON(this.deps.decrypt(job.payload_enc)) as Row;
-      return /\.(inspect|logs)$/.test(String(payload.operation_payload?.resource?.config?.task ?? ""));
+      return readOnlyManagedTask(parseStrictJSON(this.deps.decrypt(job.payload_enc)));
     } catch { return false; }
   }
   private idle(machine: string, agent: string, excludingJob = "", readOnlyObservation = false) {
@@ -498,7 +506,7 @@ export class PrivilegedExecutorStore {
     const h=this.deps.db.get<Row>("SELECT id,name,agent_id FROM managed_machines WHERE agent_id=?",job.agent_id)!;
     // Inspect/logs platform tasks observe the host without mutating it and
     // must pass an unresolved unknown lane fence (system-design ch.214).
-    this.idle(h.id,h.agent_id,job.id,/\.(inspect|logs)$/.test(String((payload as any).operation_payload?.resource?.config?.task ?? "")));
+    this.idle(h.id,h.agent_id,job.id,readOnlyManagedTask(payload));
     const executor=this.getStatus(h.id).executor!,policy=this.policy(h.id),revision=sha256(canonicalJSON(payload)),authorization=randomUUID();
     this.deps.db.run("INSERT INTO privileged_grants(id,job_id,revision,approved_by,state,expires_at) VALUES(?,?,?,?,'reserved',?)",authorization,job.id,revision,actor,job.expires_at);
     this.deps.db.run("INSERT INTO privileged_jobs(id,task_run_id,machine_id,agent_id,executor_id,install_generation,policy_generation,capability,payload_enc,payload_sha256,authorization_id,state,created_at,expires_at) VALUES(?,?,?,?,?,?,?,'operations.managed.v1',?,?,?,'queued',?,?)",job.id,job.id,h.id,h.agent_id,executor.id,executor.install_generation,policy.generation,this.deps.encrypt(canonicalJSON(payload)),revision,authorization,this.now(),job.expires_at);
@@ -576,10 +584,29 @@ export class PrivilegedExecutorStore {
     this.deps.db.run("UPDATE task_runs SET state=?,started_at=?,finished_at=?,lease_expires_at=?,cancel_requested=?,code=?,summary=?,resolved_at=?,resolved_by=?,resolution_reason=?,auto_retry_closed=1 WHERE id=? AND execution_principal='privileged_executor'", job.state, job.started_at, job.finished_at, job.lease_expires_at, job.cancel_requested, job.code, summary, job.resolved_at, job.resolved_by, job.resolution_reason, job.task_run_id);
     if(job.capability==='operations.managed.v1')this.managed?.sync(job);
   }
+  private reconcileReadOnlyObservation(job: Row, actor: string, reason: string) {
+    const { db } = this.deps;
+    if (!readOnlyManagedObservation(job, this.deps)) return false;
+    return db.transaction(() => {
+      const changed = db.run("UPDATE privileged_jobs SET resolved_at=?,resolved_by=?,resolution_reason=? WHERE id=? AND state='unknown' AND resolved_at=''",
+        this.now(), actor, reason, job.id).changes;
+      if (!changed) return false;
+      this.sync(this.row(job.id));
+      this.audit(job.machine_id, actor, 'read_only_observation_reconciled', job.id, { reason });
+      return true;
+    });
+  }
   sweep() {
     const rows = this.deps.db.all<Row>("SELECT * FROM privileged_jobs WHERE (state='queued' AND expires_at<=?) OR (state='running' AND lease_expires_at<=?)", this.now(), this.now());
     for (const row of rows) {
       this.deps.db.run("UPDATE privileged_jobs SET state=?,finished_at=?,code=? WHERE id=?", row.state === "queued" ? "cancelled" : "unknown", this.now(), row.state === "queued" ? "queue_expired" : "execution_unknown", row.id); this.sync(this.row(row.id));
+    }
+    // A claimed observation can lose its lease before the host records the
+    // claim. Without a start permit, there was no authorized execution to verify.
+    if (this.managed) {
+      const unstarted = this.deps.db.all<Row>(`SELECT * FROM privileged_jobs WHERE ${unstartedObservationLease}
+        AND NOT EXISTS (SELECT 1 FROM privileged_start_permits WHERE job_id=privileged_jobs.id)`);
+      for (const job of unstarted) this.reconcileReadOnlyObservation(job, 'system', 'read_only_observation_never_started');
     }
   }
   claim(executor: Row, value: unknown) {
@@ -633,10 +660,7 @@ export class PrivilegedExecutorStore {
     const v = object(value, ["lease_id"]); this.sweep(); const job = this.row(id);
     if (job.executor_id !== executor.id || job.install_generation !== executor.install_generation || !job.lease_id || job.lease_id !== v.lease_id) fail(403, "principal_mismatch");
     if (job.machine_id !== executor.machine_id || job.agent_id !== executor.agent_id) fail(403, "principal_mismatch");
-    if (job.state === 'unknown' && !job.resolved_at && readOnlyManagedObservation(job, this.deps)) {
-      this.deps.db.run("UPDATE privileged_jobs SET resolved_at=?,resolved_by=?,resolution_reason='read_only_observation_interrupted' WHERE id=? AND state='unknown' AND resolved_at=''", this.now(), executor.id, id);
-      this.sync(this.row(id));
-      this.audit(job.machine_id, executor.id, 'read_only_observation_reconciled', id);
+    if (job.state === 'unknown' && !job.resolved_at && this.reconcileReadOnlyObservation(job, executor.id, 'read_only_observation_interrupted')) {
       return { job: this.get(id), release_fence: true };
     }
     return { job: this.get(id), release_fence: terminal(job.state) && (job.state !== "unknown" || !!job.resolved_at) };
@@ -646,7 +670,7 @@ export class PrivilegedExecutorStore {
     const payload = parseStrictJSON(this.deps.decrypt(job.payload_enc)) as PrivilegedPayload;
     const expectedStep = payload.kind === "script" ? "execute" : payload.kind==='managed' ? 'managed.execute' : "docker." + payload.operation;
     validate(() => nonce(v.executor_nonce)); if (v.step_id !== expectedStep) fail(400, "unsupported_execution_step");
-    this.idle(job.machine_id, job.agent_id, job.id);
+    this.idle(job.machine_id, job.agent_id, job.id, readOnlyManagedTask(payload));
     const previous = this.deps.db.get<Row>("SELECT * FROM privileged_start_permits WHERE job_id=? AND step_id=?", id, v.step_id);
     if (previous) {
       if (previous.executor_nonce !== v.executor_nonce) fail(409, "replay_conflict");
