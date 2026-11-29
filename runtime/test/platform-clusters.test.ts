@@ -2507,10 +2507,18 @@ test('registry browsing reuses signed results, coalesces refreshes and recovers 
  };
  assert.equal((await f.req(path,'POST',input,'member')).status,403);
  assert.equal((await browse({after:'v1'})).status,400);
+ const cold=(await f.req('/private-registry?view=images')).body;
+ assert.equal(cold.catalog_snapshot,null);
+ assert.equal(cold.deployments[0].cluster_revision,f.c.revision);
+ assert.equal(cold.deployments[0].machine_name,'Machine A');
+ assert.equal(f.store.actions(f.registry.id).filter(run=>run.action==='registry.inspect').length,0);
  const {status,body:first}=await browse();assert.equal(status,200,JSON.stringify(first));
  assert.equal(first.snapshot,null);
  assert.equal((await browse()).body.run.id,first.run.id);
  signSuccess({repositories:['team/api']});
+ const initial=(await f.req('/private-registry?view=images')).body;
+ assert.deepEqual(initial.catalog_snapshot.result.repositories,['team/api']);
+ assert.equal(f.store.actions(f.registry.id).filter(run=>run.action==='registry.inspect').length,1);
  assert.deepEqual((await browse()).body.snapshot.result.repositories,['team/api']);
  assert.equal((await browse()).body.run,null);
  f.advance(5*60000);
@@ -2553,6 +2561,7 @@ test('registry snapshot is scoped to page, current app references and the last c
  f.advance(1);
  const cleanup=await f.req('/private-registry/images/cleanup','POST',{cluster_id:f.c.id,revision:f.registry.revision,confirmed:true});
  assert.equal(cleanup.status,202);
+ assert.equal((await f.req('/private-registry?view=images')).body.catalog_snapshot,null);
  assert.equal((await browse()).body.error,'registry_cleanup_in_progress');
  f.finish('a',{deleted:1});
  f.advance(1);

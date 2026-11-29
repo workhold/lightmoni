@@ -15,7 +15,10 @@ const terminal = new Set(['succeeded','failed','cancelled','expired','unknown'])
 export function indexRegistryBrowse(store:PlatformStore) {
   store.deps.db.exec(`CREATE INDEX IF NOT EXISTS ops_registry_inspection_history
     ON ops_platform_runs(resource_id,resource_revision,agent_id,created_at DESC)
-    WHERE action='registry.inspect'`);
+    WHERE action='registry.inspect';
+    CREATE INDEX IF NOT EXISTS ops_registry_cleanup_history
+    ON ops_platform_runs(created_at DESC,resource_id)
+    WHERE action='registry.cleanup'`);
 }
 
 function target(store:PlatformStore,cid:string) {
@@ -74,38 +77,54 @@ interface BrowseSnapshot {
   stale: boolean;
 }
 
+function recentRegistryReads(store:PlatformStore,b:Row,current:ReturnType<typeof target>) {
+  const {db,now,decrypt}=store.deps;
+  const {app,machine}=current;
+  const config=readConfig(store,b,current);
+  const at=now().getTime();
+  const cleanup=db.get<{created_at:string}>(`SELECT created_at FROM ops_platform_runs
+    WHERE resource_id=? AND action='registry.cleanup' ORDER BY created_at DESC,rowid DESC LIMIT 1`,app.id);
+  const after=[new Date(at-historyMS).toISOString(),cleanup?.created_at??''].sort().at(-1)!;
+  const rows=db.all<Row>(`SELECT id,job_id,state,updated_at,payload_cipher FROM ops_platform_runs
+    WHERE action='registry.inspect' AND resource_id=? AND resource_revision=? AND agent_id=? AND created_at>?
+    ORDER BY created_at DESC,rowid DESC LIMIT 100`,app.id,app.revision,machine.agent_id,after);
+  const matching=rows.filter(row=>{
+    const saved=JSON.parse(decrypt(row.payload_cipher)).resource.config;
+    if(saved.cluster_id!==config.cluster_id||saved.machine_id!==config.machine_id||saved.endpoint!==config.endpoint
+      ||saved.repository!==b.repository||saved.after!==b.after||JSON.stringify(saved.aliases)!==JSON.stringify(config.aliases))return false;
+    return !b.repository||(saved.usage_complete!==false)===config.usage_complete
+      && usageHash(saved.references.filter((ref:Row)=>ref.repository===b.repository))===config.usage_hash;
+  });
+  const signed=db.get("SELECT 1 FROM sqlite_master WHERE type='table' AND name='privileged_jobs'");
+  const success=signed&&matching.find(row=>row.state==='succeeded'&&db.get(
+    "SELECT id FROM privileged_jobs WHERE id=? AND agent_id=? AND state='succeeded'",row.job_id,machine.agent_id));
+  const latest=matching[0];
+  const snapshot:BrowseSnapshot|null=success?{
+    result:store.action(success.id).result,
+    observed_at:success.updated_at,
+    stale:at-Date.parse(success.updated_at)>=(b.repository?versionFreshMS:catalogFreshMS)||latest.id!==success.id,
+  }:null;
+  const active=matching.find(row=>!terminal.has(row.state));
+  return {snapshot,active,latest,at,config};
+}
+
+export function registryCatalogSnapshot(store:PlatformStore,clusterID:string) {
+  try {
+    return recentRegistryReads(store,{cluster_id:clusterID},target(store,clusterID)).snapshot;
+  }catch(e){
+    if(!(e instanceof HTTPError))throw e;
+    return null;
+  }
+}
+
 export function browseRegistryContent(store:PlatformStore,b:Row,actor:string) {
   validateQuery(b);
   if(b.refresh!==undefined&&typeof b.refresh!=='boolean')fail(400,'invalid_registry_query');
-  const {db,now,decrypt}=store.deps;
+  const {db}=store.deps;
   return db.transaction(()=>{
     assertRegistryIdle(db);
     const current=target(store,b.cluster_id),{app,machine}=current;
-    const config=readConfig(store,b,current);
-    const at=now().getTime();
-    const cleanup=db.get<{created_at:string}>(`SELECT created_at FROM ops_platform_runs
-      WHERE resource_id=? AND action='registry.cleanup' ORDER BY created_at DESC,rowid DESC LIMIT 1`,app.id);
-    const after=[new Date(at-historyMS).toISOString(),cleanup?.created_at??''].sort().at(-1)!;
-    const rows=db.all<Row>(`SELECT id,job_id,state,updated_at,payload_cipher FROM ops_platform_runs
-      WHERE action='registry.inspect' AND resource_id=? AND resource_revision=? AND agent_id=? AND created_at>?
-      ORDER BY created_at DESC,rowid DESC LIMIT 100`,app.id,app.revision,machine.agent_id,after);
-    const matching=rows.filter(row=>{
-      const saved=JSON.parse(decrypt(row.payload_cipher)).resource.config;
-      if(saved.cluster_id!==config.cluster_id||saved.machine_id!==config.machine_id||saved.endpoint!==config.endpoint
-        ||saved.repository!==b.repository||saved.after!==b.after||JSON.stringify(saved.aliases)!==JSON.stringify(config.aliases))return false;
-      return !b.repository||(saved.usage_complete!==false)===config.usage_complete
-        && usageHash(saved.references.filter((ref:Row)=>ref.repository===b.repository))===config.usage_hash;
-    });
-    const signed=db.get("SELECT 1 FROM sqlite_master WHERE type='table' AND name='privileged_jobs'");
-    const success=signed&&matching.find(row=>row.state==='succeeded'&&db.get(
-      "SELECT id FROM privileged_jobs WHERE id=? AND agent_id=? AND state='succeeded'",row.job_id,machine.agent_id));
-    const latest=matching[0];
-    const snapshot:BrowseSnapshot|null=success?{
-      result:store.action(success.id).result,
-      observed_at:success.updated_at,
-      stale:at-Date.parse(success.updated_at)>=(b.repository?versionFreshMS:catalogFreshMS)||latest.id!==success.id,
-    }:null;
-    const active=matching.find(row=>!terminal.has(row.state));
+    const {snapshot,active,latest,at,config}=recentRegistryReads(store,b,current);
     if(active)return {snapshot,run:store.action(active.id),error:''};
     if(snapshot&&!snapshot.stale&&!b.refresh)return {snapshot,run:null,error:''};
     if(latest&&latest.state!=='succeeded'&&at-Date.parse(latest.updated_at)<retryMS&&!b.refresh)

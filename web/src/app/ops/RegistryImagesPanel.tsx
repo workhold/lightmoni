@@ -16,10 +16,11 @@ export default function RegistryImagesPanel({registry,clusterName,onChange,machi
   const deployments=registry.deployments??[];
   const [selected,setSelected]=useState<string>(),[repository,setRepository]=useState<string>();
   const cid=selected??deployments[0]?.cluster_id;
-  const [repositories,setRepositories]=useState<string[]>([]),[versions,setVersions]=useState<Version[]>([]),[next,setNext]=useState<string|null>(null),[cursors,setCursors]=useState<string[]>([]);
+  const prefetched=cid===deployments[0]?.cluster_id&&!registry.cleanup_run?registry.catalog_snapshot as Snapshot|null:undefined;
+  const [repositories,setRepositories]=useState<string[]>(prefetched?.result.repositories??[]),[versions,setVersions]=useState<Version[]>([]),[next,setNext]=useState<string|null>(null),[cursors,setCursors]=useState<string[]>([]);
   const [pollRevision,setPollRevision]=useState(0),[executionOpen,setExecutionOpen]=useState(false),[usageComplete,setUsageComplete]=useState(true);
   const [loading,setLoading]=useState(false),[error,setError]=useState(''),[hostTaskBlocked,setHostTaskBlocked]=useState(false),[confirm,setConfirm]=useState(false),[cleanup,setCleanup]=useState<Run>(),[submitting,setSubmitting]=useState(false);
-  const [snapshot,setSnapshot]=useState<Snapshot>();
+  const [snapshot,setSnapshot]=useState<Snapshot|undefined>(prefetched??undefined);
   const generation=useRef(0),cleanupGeneration=useRef(0);
   const pending=useRef(false),request=useRef<AbortController|undefined>(undefined);
   const browsePaused=useRef(false);
@@ -91,8 +92,9 @@ export default function RegistryImagesPanel({registry,clusterName,onChange,machi
     finally{if(seq===generation.current){setLoading(false);pending.current=false;}}
   },[cid,explain]);
   useEffect(()=>{
-    setRepository(undefined);setRepositories([]);setCursors([]);
-    if(!registry.cleanup_run)void query(undefined,undefined,false,true);
+    setRepository(undefined);setRepositories(prefetched?.result.repositories??[]);setCursors([]);
+    setSnapshot(prefetched??undefined);setVersions([]);setNext(null);setUsageComplete(true);setError('');setHostTaskBlocked(false);setLoading(false);
+    if(!registry.cleanup_run&&(!prefetched||prefetched.stale))void query();
     return()=>{generation.current++;request.current?.abort();pending.current=false;};
   },[query,registry.revision]);
   useEffect(()=>{
