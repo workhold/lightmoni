@@ -85,10 +85,8 @@ export class PrivilegedExecutorRunner {
     await this.heartbeat();
     // A previous process may have submitted an intent. Never resume its script,
     // even when no PID exists, or replace its start nonce after a reboot.
-    for (const row of this.journal.all()) {
-      if (row.state === "prepared") this.journal.finish(row.job_id, "failed", failure("failed", "prepared_interrupted"));
-    }
-    for (const row of this.journal.all()) if (["failed", "succeeded", "unknown"].includes(row.state) && !this.journal.reported(row.job_id)) await this.report(row);
+    for (const jobID of this.journal.preparedJobIDs()) this.journal.finish(jobID, "failed", failure("failed", "prepared_interrupted"));
+    for (const row of this.journal.unreported()) await this.report(row);
     const fence = this.journal.fenced();
     if (fence) { await this.reconcile(fence); if (this.journal.fenced()) return; }
     const claimSlot = requestedJobID ? "ssh-claim:" + requestedJobID : "claim";

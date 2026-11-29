@@ -985,6 +985,7 @@ export function registerServiceDeployments(
         actions: [{ kind: "systemd_probe", unit: config.unit, releaseDirectory: config.release_directory, preflightID, targetRevision: revision }],
         capabilities: ["systemd.probe"],
         target: { config: { unit: config.unit, release_directory: config.release_directory }, actor: actorID, preflight_id: preflightID },
+        readOnlyObservation: true,
         expiresInSeconds: 10 * 60,
       });
       db.run("UPDATE service_target_preflights SET job_id=? WHERE id=?", String(job.id), preflightID);

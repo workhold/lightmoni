@@ -80,6 +80,27 @@ test('job replay is idempotent only for the same canonical payload digest and gr
   assert.equal(journal.all().length, 1);
 });
 
+test('the runner reads only prepared jobs, pending reports and the first unreleased fence', t => {
+  const f = fixture(t), journal = f.open(true);
+  const done = prepared(journal, 'reported', 'done-grant');
+  journal.finish(done.id, 'failed', { ...succeeded, state: 'failed' });
+  journal.acknowledge(done.id);
+  const waiting = prepared(journal, 'prepared', 'waiting-grant');
+  const interrupted = prepared(journal, 'unknown', 'interrupted-grant');
+  journal.intent(interrupted.id, 'permit', interrupted.nonce, interrupted.unit);
+  journal.finish(interrupted.id, 'unknown', { ...succeeded, state: 'unknown' });
+
+  assert.deepEqual(journal.preparedJobIDs(), [waiting.id]);
+  assert.deepEqual(journal.unreported().map(job => job.job_id), [interrupted.id]);
+  assert.equal(journal.fenced()?.job_id, interrupted.id);
+  journal.acknowledge(interrupted.id);
+  assert.deepEqual(journal.unreported(), []);
+  assert.equal(journal.fenced()?.job_id, interrupted.id);
+  journal.releaseFence(interrupted.id);
+  assert.equal(journal.fenced(), undefined);
+  assert.equal(journal.get(done.id)?.state, 'failed');
+});
+
 test('consumed grants stay consumed after a terminal result and database reopen', t => {
   const f = fixture(t), journal = f.open(true), job = prepared(journal);
   assert.throws(() => journal.intent(job.id, 'permit-wrong', '0'.repeat(64), job.unit), /journal_state_conflict/);

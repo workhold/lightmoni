@@ -63,8 +63,18 @@ export class ExecutorJournal {
     return row ? this.decode(row) : undefined;
   }
   all(): JournalJob[] { return this.db.prepare("SELECT * FROM jobs ORDER BY rowid").all().map(row => this.decode(row)); }
-  fenced(): JournalJob | undefined { return this.all().find(row => ["intent", "running", "unknown"].includes(row.state) && !this.released(row.job_id)); }
-  private released(jobID: string): boolean { return !!this.db.prepare("SELECT 1 FROM metadata WHERE key=?").get("released:" + jobID); }
+  preparedJobIDs(): string[] {
+    return this.db.prepare("SELECT job_id FROM jobs WHERE state='prepared' ORDER BY rowid").all().map(row => String(row.job_id));
+  }
+  unreported(): JournalJob[] {
+    return this.db.prepare(`SELECT * FROM jobs WHERE state IN ('failed','succeeded','unknown')
+      AND NOT EXISTS (SELECT 1 FROM metadata WHERE key='reported:' || jobs.job_id) ORDER BY rowid`).all().map(row => this.decode(row));
+  }
+  fenced(): JournalJob | undefined {
+    const row = this.db.prepare(`SELECT * FROM jobs WHERE state IN ('intent','running','unknown')
+      AND NOT EXISTS (SELECT 1 FROM metadata WHERE key='released:' || jobs.job_id) ORDER BY rowid LIMIT 1`).get();
+    return row ? this.decode(row) : undefined;
+  }
   releaseFence(jobID: string): void {
     const row = this.get(jobID);
     if (!row || row.state !== "unknown") refuse("journal_state_conflict");
