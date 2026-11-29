@@ -138,6 +138,7 @@ export class PrivilegedExecutorStore {
       CREATE TABLE IF NOT EXISTS privileged_grants(id TEXT PRIMARY KEY,job_id TEXT NOT NULL UNIQUE,revision TEXT NOT NULL,approved_by TEXT NOT NULL,state TEXT NOT NULL,expires_at TEXT NOT NULL,revoked_at TEXT NOT NULL DEFAULT '');
       CREATE TABLE IF NOT EXISTS privileged_jobs(id TEXT PRIMARY KEY,task_run_id TEXT NOT NULL UNIQUE,machine_id TEXT NOT NULL,agent_id TEXT NOT NULL,executor_id TEXT NOT NULL,install_generation INTEGER NOT NULL,policy_generation INTEGER NOT NULL,capability TEXT NOT NULL,payload_enc TEXT NOT NULL,payload_sha256 TEXT NOT NULL,authorization_id TEXT NOT NULL,state TEXT NOT NULL,phase TEXT NOT NULL DEFAULT 'queued',lease_id TEXT NOT NULL DEFAULT '',lease_expires_at TEXT NOT NULL DEFAULT '',created_at TEXT NOT NULL,expires_at TEXT NOT NULL,started_at TEXT NOT NULL DEFAULT '',finished_at TEXT NOT NULL DEFAULT '',cancel_requested INTEGER NOT NULL DEFAULT 0,code TEXT NOT NULL DEFAULT '',output_enc TEXT NOT NULL DEFAULT '',event_sequence INTEGER NOT NULL DEFAULT 0,resolved_at TEXT NOT NULL DEFAULT '',resolved_by TEXT NOT NULL DEFAULT '',resolution_reason TEXT NOT NULL DEFAULT '');
       CREATE INDEX IF NOT EXISTS privileged_jobs_host ON privileged_jobs(machine_id,state);
+      CREATE INDEX IF NOT EXISTS privileged_jobs_executor_state_time ON privileged_jobs(executor_id,state,created_at,id);
       CREATE INDEX IF NOT EXISTS privileged_jobs_queued_expiry ON privileged_jobs(expires_at,id) WHERE state='queued';
       CREATE INDEX IF NOT EXISTS privileged_jobs_lease_expiry ON privileged_jobs(lease_expires_at,id) WHERE state='running';
       CREATE INDEX IF NOT EXISTS privileged_jobs_pending_maintenance ON privileged_jobs(state,agent_id,machine_id) WHERE ${PRIVILEGED_JOBS_PENDING_MAINTENANCE};
@@ -201,7 +202,8 @@ export class PrivilegedExecutorStore {
     if(this.hasTable("agent_jobs")) {
       if(this.deps.db.get(`SELECT id FROM agent_jobs WHERE agent_id=? AND id<>? AND ${blockingAgentJobSQL(this.deps.db)} AND (state<>'queued' OR execution_principal='ordinary_agent') AND (state<>'unknown' OR ?) LIMIT 1`,agent,excludingJob,fence))fail(409,"machine_execution_locked");
     }
-    if (this.hasTable("task_runs") && this.deps.db.get("SELECT id FROM task_runs WHERE host_id=? AND id<>? AND (state IN ('queued','running') OR (state='unknown' AND resolved_at='' AND superseded_by='' AND ?)) LIMIT 1", machine, excludingJob, fence)) fail(409, "machine_execution_locked");
+    if (this.hasTable("task_runs") && this.deps.db.get(`SELECT id FROM task_runs WHERE host_id=? AND id<>?
+      AND state IN ('queued','running','unknown') AND (state<>'unknown' OR (resolved_at='' AND superseded_by='' AND ?)) LIMIT 1`, machine, excludingJob, fence)) fail(409, "machine_execution_locked");
   }
   private policy(machine: string): Row {
     return this.deps.db.get<Row>("SELECT * FROM privileged_machine_policies WHERE machine_id=?", machine) ?? { machine_id: machine, generation: 0, capabilities_json: "[]", agent_id: "" };

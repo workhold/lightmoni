@@ -40,6 +40,7 @@ const ACTIVE = [
   "running",
 ];
 const activeStatesSQL = ACTIVE.map(state => `'${state}'`).join(",");
+const runListColumns = "id,resource_id,resource_revision,agent_id,action,state,result_json,job_id,actor,dedupe_key,created_at,updated_at";
 export const safeObject = (value: unknown): Record<string, any> => {
   if (
     !value ||
@@ -113,6 +114,7 @@ export class OperationsPlatformStore implements PlatformStore {
    agent_id TEXT NOT NULL,action TEXT NOT NULL,state TEXT NOT NULL,payload_cipher TEXT NOT NULL,result_json TEXT NOT NULL,
    job_id TEXT NOT NULL,actor TEXT NOT NULL,dedupe_key TEXT UNIQUE,created_at TEXT NOT NULL,updated_at TEXT NOT NULL);
    CREATE INDEX IF NOT EXISTS ops_platform_run_resource ON ops_platform_runs(resource_id,created_at);
+   CREATE INDEX IF NOT EXISTS ops_platform_run_created ON ops_platform_runs(created_at);
    CREATE INDEX IF NOT EXISTS ops_platform_run_job ON ops_platform_runs(job_id);
    CREATE INDEX IF NOT EXISTS ops_registry_pending_read ON ops_platform_runs(resource_id,created_at,id)
      WHERE action='registry.inspect' AND state IN (${activeStatesSQL});
@@ -504,16 +506,10 @@ export class OperationsPlatformStore implements PlatformStore {
     return this.runView(this.runRow(id));
   }
   actions(resourceID?: string) {
-    return (
-      resourceID
-        ? this.deps.db.all(
-            "SELECT * FROM ops_platform_runs WHERE resource_id=? ORDER BY created_at DESC,rowid DESC LIMIT 100",
-            resourceID,
-          )
-        : this.deps.db.all(
-            "SELECT * FROM ops_platform_runs ORDER BY created_at DESC,rowid DESC LIMIT 100",
-          )
-    ).map((r) => this.runView(r));
+    const scope = resourceID ? "WHERE resource_id=?" : "";
+    return this.deps.db.all(`SELECT ${runListColumns} FROM ops_platform_runs ${scope}
+      ORDER BY created_at DESC,rowid DESC LIMIT 100`, ...(resourceID ? [resourceID] : []))
+      .map(row => this.runView(row));
   }
   private duplicate(key?: string) {
     if (!key) return undefined;

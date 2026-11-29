@@ -51,6 +51,26 @@ test('system registry registration can be deleted after uninstall and cache refe
  const deleted=await f.req('/resources/'+a.id,'DELETE',{revision:a.revision});
  assert.equal(deleted.status,200,JSON.stringify(deleted.body));assert.equal((await f.req('/private-registry')).body.application,null);
 });
+test('operation history keeps its scope, limit and insertion order for equal timestamps', async t => {
+  const f = await fixture(t);
+  const at = '2026-01-01T00:00:00.000Z';
+  f.db.transaction(() => {
+    for (let i = 0; i < 104; i++) {
+      f.db.run(`INSERT INTO ops_platform_runs(id,resource_id,resource_revision,agent_id,action,state,payload_cipher,result_json,job_id,actor,created_at,updated_at)
+        VALUES(?,?,1,'a','inspect','succeeded','private payload',?,'','admin',?,?)`,
+      `run-${i}`, i % 2 === 0 ? 'first' : 'second', JSON.stringify({ count: i, password: 'fixture' }), at, at);
+    }
+  });
+  const overview = (await f.req('/overview')).body.runs;
+  const latest = (await f.req('/runs')).body.runs;
+  const scoped = (await f.req('/runs?resource_id=first')).body.runs;
+  assert.deepEqual(overview, latest);
+  assert.deepEqual(latest.map((run: any) => run.id), Array.from({ length: 100 }, (_, i) => `run-${103 - i}`));
+  assert.deepEqual(scoped.map((run: any) => run.id), Array.from({ length: 52 }, (_, i) => `run-${102 - 2 * i}`));
+  assert.equal(latest[0].payload_cipher, undefined);
+  assert.deepEqual(latest[0].result, { count: 103, password: '[redacted]' });
+});
+
 async function fixture(t: any, fetcher?: typeof fetch, reconciliationEnabled=false) {
   const db = new DB(":memory:");
   db.exec(
