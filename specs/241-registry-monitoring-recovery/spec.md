@@ -1,6 +1,7 @@
 # 镜像浏览与应用监控恢复
 
-**分支** `codex/241-registry-monitoring-recovery`  
+**分支** `codex/241-registry-monitoring-recovery`
+
 **日期** 2026-11-29
 
 ## 用户场景与验收
