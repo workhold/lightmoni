@@ -34,7 +34,7 @@ export default function AgentUpdateProgress({value,canApprove}:{value:unknown;ca
  const recoveryReviewed=recoveryReady&&recoveryReview===record.recovery_revision;
  const progress=agentUpdateStageProgress(record),stageText=(stage:string)=>({ready:t('已核对发行与主机','Release and host verified'),starting:t('正在启动维护','Starting maintenance'),accepted:t('维护器已接收','Maintainer accepted'),preparing:t('正在准备发行包','Preparing release'),switching:t('正在切换程序','Switching runtime'),verifying:t('正在核验目标发行','Verifying target release'),waiting_confirmation:t('等待新进程健康确认','Waiting for health confirmation'),succeeded:t('更新成功','Update succeeded'),rolled_back:t('已恢复原程序','Previous runtime restored'),failed:t('更新失败','Update failed'),unknown:t('结果待核对','Outcome needs verification'),cancelled:t('已取消','Cancelled'),rollback_failed:t('自动恢复未确认','Automatic recovery unconfirmed')} as Record<string,string>)[stage]||stage;
  const progressStage=awaiting?(expired?t('计划已过期','Plan expired'):t('等待管理员审批','Waiting for administrator approval')):stageText(progress.stage);
- const progressHint=awaiting?(expired?t(' · 请让助手重新准备',' · Ask the assistant to prepare a new plan'):t(' · 确认后开始执行',' · Execution starts after confirmation')):t(' · 等待服务端阶段记录',' · Waiting for a server stage record');
+ const progressHint=awaiting?(expired?t(' · 请让助手重新准备',' · Ask the assistant to prepare a new plan'):t(' · 在此审阅，确认后开始执行',' · Review here. Execution starts after confirmation.')):t(' · 等待服务端阶段记录',' · Waiting for a server stage record');
  const failure=(problem:unknown)=>{setError(problem instanceof Error?updateMessageText(problem.message,t):t('操作失败，请重试','Operation failed. Retry.'))};
  async function apply(){
   if(!canApprove||!awaiting||!reviewed||busy||expired)return;
@@ -117,7 +117,7 @@ export default function AgentUpdateProgress({value,canApprove}:{value:unknown;ca
       </div>
     </div>}
     {(error||record.error)&&<div className="lm-update-error">{error||record.error}</div>}
-    {record.status==='failed'&&<span className="lm-update-note">{t('请打开原更新记录核对最后阶段和主机状态。','Open the original update record to check the last stage and host state.')}</span>}
+    {record.status==='failed'&&<span className="lm-update-note">{t('在技术详情查看最后阶段和主机状态。','Check the final stage and host state in technical details.')}</span>}
     <details className="lm-update-details">
       <summary>{t('技术详情','Technical details')}</summary>
       <AgentUpdatePlanSummary record={record}/>

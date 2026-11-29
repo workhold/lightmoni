@@ -145,6 +145,32 @@ async function configure(f: any, cfg: any = config) {
   return result.data;
 }
 
+test('batch archive moves only the owner’s selected conversations and restores their original content', async t => {
+  const f=await fixture(t);
+  const a=(await f.request('/sessions','POST',{title:'First',category:'Review'})).data;
+  const b=(await f.request('/sessions','POST',{title:'Second'})).data;
+  f.user.id='bob';
+  const other=(await f.request('/sessions','POST',{title:'Another owner'})).data;
+  f.user.id='alice';
+  const submit={session_ids:[a.id,b.id,a.id,other.id],archived:true};
+  const first=await f.request('/sessions/archive','POST',submit);
+  assert.equal(first.status,200);
+  assert.equal(first.data.items.length,2);
+  assert.deepEqual(first.data.skipped,[{id:other.id,reason:'unavailable'}]);
+  assert.deepEqual((await f.request('/sessions/archive','POST',submit)).data,first.data);
+  assert.deepEqual((await f.request('/sessions')).data.items,[]);
+  assert.equal((await f.request('/sessions?archived=1')).data.items.length,2);
+  const archived=(await f.request(`/sessions/${a.id}`)).data;
+  assert.equal(archived.archived_at,first.data.items[0].archived_at);
+  assert.equal(archived.category,'Review');
+  assert.deepEqual(archived.messages,[]);
+  await f.request('/sessions/archive','POST',{session_ids:[a.id],archived:false});
+  const active=(await f.request('/sessions')).data.items;
+  assert.deepEqual(active.map((s:any)=>s.id),[a.id]);
+  assert.equal(active[0].archived_at,undefined);
+  assert.deepEqual((await f.request('/sessions?archived=1')).data.items.map((s:any)=>s.id),[b.id]);
+});
+
 test("session review status follows native deployment and operation records", async t => {
   let deploymentStatus = "awaiting_approval", operationState = "awaiting_approval";
   const runtime: Runtime = async (_input, _signal, _tool, emit) => {
@@ -582,6 +608,8 @@ test("concurrent turn rejects, cancellation releases slot and accounts unknown c
   await started;
   const running = (await f.request(path)).data;
   assert.equal(running.status, "running");
+  assert.deepEqual((await f.request('/sessions/archive','POST',{session_ids:[sid],archived:true})).data,
+    {items:[],skipped:[{id:sid,reason:'running'}]});
   assert.equal(running.events[0].data.request_id, input.request_id);
   const duplicate = await f.request(path + "/turns", "POST", input);
   assert.equal(duplicate.status, 409);

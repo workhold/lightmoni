@@ -349,7 +349,7 @@ export function createClusterWorkloads(
         AND (job.id IS NULL OR job.state!='unknown' OR (${blockingAgentJobSQL(db, 'job')}))`, applicationID)
       .map((run) => run.id),
   );
-  const availability = createAvailability(db, deps.now, agent, key => machine(key).agent_id);
+  const availability = createAvailability(db, deps.now, agent, key => machine(key).agent_id, !!options.reconciliation);
   const availabilityRows = (owner: string, cid: string) => availability.refresh(desired(store.get(owner, 'application'), cid), rows(owner, false, cid));
   const available = (i: Row) => availabilityRows(i.owner_id, i.cluster_id).find(v => v.id === i.id);
   const serving = (i: Row) => !!available(i)?.serving;
@@ -2535,6 +2535,16 @@ export function createClusterWorkloads(
     const inspection = /\.(inspect|logs)$/.test(config.task),
       logs = config.task.endsWith(".logs"),
       code = String(update.code ?? run.result.code ?? "");
+    if (config.reconciliation_resource_id && Number.isInteger(config.reconciliation_generation))
+      options.reconciliation?.observedJob(config.reconciliation_resource_id, config.reconciliation_generation, run.id);
+    if (logs) { publish(i.owner_id); return; }
+    if (inspection && run.state !== 'succeeded' && i.desired_state==='running') {
+      // An unavailable read is not evidence of a failed workload. Keep the
+      // last signed observation; fresh confirmations still expire normally.
+      db.run('UPDATE ops_cluster_instances SET updated_at=? WHERE id=?', at(), i.id);
+      publish(i.owner_id);
+      return;
+    }
     let state = i.state,
       healthy = i.healthy,
       observed = i.observed_generation,

@@ -1933,6 +1933,27 @@ test('click upgrade preserves refresh and HTTP readiness through managed route a
  await f.platform.tick();assert.ok(f.store.actions(a.id).some(r=>r.action==='stop'));
 });
 
+test('failed read-only inspection preserves signed health and automatically observes the real next result',async t=>{
+  const f=await fixture(t,undefined,true),app=f.app(f.createCluster());
+  f.db.run('UPDATE agents SET heartbeat=?',JSON.stringify({operations_capabilities:['operations.platform.reconciliation.v1']}));
+  await f.action(app,'deploy');f.finish('a');
+  const observe=()=>f.db.get<any>('SELECT healthy,last_seen,health_failures FROM ops_cluster_instances WHERE owner_id=?',app.id);
+  const before=observe();
+  f.advance(5001);f.heartbeat('a');await f.reconciliation.tick();
+  const failed=f.finish('a',{code:'ssh_dispatch_failed'},'failed');
+  assert.equal(failed.payload.resource.config.task,'workload.inspect');
+  assert.deepEqual(observe(),before);
+  assert.equal(f.store.get(app.id).status.instances[0].healthy,true);
+  for(let index=0;index<5&&!f.db.get("SELECT id FROM agent_jobs WHERE agent_id='a' AND state='queued'");index++){
+    f.advance(5001);f.heartbeat('a');await f.reconciliation.tick();
+  }
+  const fresh=f.finish('a',{healthy:false,configuration_matches:true,containers:[{running:true}]});
+  assert.equal(fresh.payload.resource.config.task,'workload.inspect');
+  assert.equal(observe().healthy,0);
+  assert.notEqual(observe().last_seen,before.last_seen);
+  assert.equal(f.store.get(app.id).status.instances[0].healthy,false);
+});
+
 test('registered deployment inventory verifies current content, repairs manual instances and retains desired work while offline',async t=>{
   const f=await fixture(t,undefined,true),c=f.createCluster(),app=f.app(c);
   f.db.run('UPDATE agents SET heartbeat=?',JSON.stringify({operations_capabilities:['operations.platform.reconciliation.v1']}));

@@ -5,6 +5,8 @@ export interface AgentUpdateAssistantStore {
   listReleases(): any[];
   assistantPlan(machineID: string, input: { action: "upgrade" | "rollback"; target_sha256?: string; credential_id?: string }, actorID: string, signal: AbortSignal): Promise<any>;
   assistantGet(machineID: string, updateID: string): any;
+  assistantPlanRollout?(machineIDs: string[], actorID: string, signal: AbortSignal): Promise<any>;
+  assistantGetRollout?(rolloutID: string): any;
 }
 const string = { type: "string" };
 const schema = (properties: Record<string, unknown>, required: string[] = []) => ({ type: "object", properties, required, additionalProperties: false });
@@ -20,7 +22,7 @@ export function agentUpdateTools(store: AgentUpdateAssistantStore): Tool[] {
     },
     {
       name: "propose_agent_update", effect: "draft",
-      description: "Prepare a reviewable Agent upgrade or rollback plan for a registered host. Waits up to 90 seconds for active work to finish, then performs a fixed read-only SSH probe with an existing credential. It never changes the host, starts an upgrade, or reveals secrets. Before every update batch, refresh list_agent_releases and pin the target using the host architecture and the immutable SHA256 from that fresh list. Rollback selects the retained previous release. If the target digest changed, refresh and re-evaluate once; existing maintenance or host-task conflicts are not retryable. Unknown outcomes or a drain timeout require review before a new attempt. Return review_url for approval in host management or the inline plan review.",
+      description: "Prepare an Agent upgrade or rollback plan to approve with the card in this conversation. Waits up to 90 seconds for active work, then uses a fixed read-only SSH probe. Before every update batch or single upgrade, refresh list_agent_releases and use the host architecture and published SHA256. A rollback uses the retained previous release. If the digest changed, re-evaluate once; existing maintenance or host-task conflicts are not retryable. Use get_agent_update for existing or unknown records. Tell the administrator to review and confirm in this conversation. The link is the original audit record.",
       schema: schema({ machine_id: string, action: { type: "string", enum: ["upgrade", "rollback"] }, target_sha256: { type: "string", pattern: "^[a-f0-9]{64}$" }, credential_id: string }, ["machine_id", "action"]),
       execute: async (input, signal, user) => {
         admin(user); object(input, ["machine_id", "action", "target_sha256", "credential_id"], ["machine_id", "action"]);
@@ -39,5 +41,25 @@ export function agentUpdateTools(store: AgentUpdateAssistantStore): Tool[] {
       schema: schema({ machine_id: string, update_id: string }, ["machine_id", "update_id"]),
       execute: async (input, _signal, user) => { admin(user); object(input, ["machine_id", "update_id"], ["machine_id", "update_id"]); return store.assistantGet(text(input.machine_id), text(input.update_id)); },
     },
+    ...(store.assistantPlanRollout && store.assistantGetRollout ? [
+      {
+        name: 'propose_agent_rollout', effect: 'draft' as const,
+        description: 'Prepare the latest compatible Agent release for a named set of registered hosts. The center pins the per-host architecture and SHA256 after fixed read-only preflights. The saved batch is reviewed and confirmed in this conversation before it can run.',
+        schema: schema({machine_ids:{type:'array',items:string,minItems:1,maxItems:20,uniqueItems:true}},['machine_ids']),
+        execute: async (input: any, signal: AbortSignal, user?: {id:string;role:string}) => {
+          admin(user); object(input,['machine_ids'],['machine_ids']);
+          return store.assistantPlanRollout!(input.machine_ids,user!.id,signal);
+        },
+      },
+      {
+        name: 'get_agent_rollout', effect: 'read' as const,
+        description: 'Read the exact Agent batch and per-host receipts. The conversation can review, pause, resume, or cancel the saved batch using the administrator controls.',
+        schema: schema({rollout_id:string},['rollout_id']),
+        execute: async (input: any, _signal: AbortSignal, user?: {id:string;role:string}) => {
+          admin(user); object(input,['rollout_id'],['rollout_id']);
+          return store.assistantGetRollout!(text(input.rollout_id));
+        },
+      },
+    ] : []),
   ];
 }

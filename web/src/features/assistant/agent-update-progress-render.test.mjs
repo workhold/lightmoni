@@ -59,6 +59,6 @@ test('unknown native record renders read-only reconciliation and reviewed recove
 
 test('failed updates show recovery guidance without presenting its steps as completed', () => {
   const html = renderToStaticMarkup(createElement(AgentUpdateProgress, { value: { ...record, status: 'failed' }, canApprove: true }));
-  assert.match(html, /请打开原更新记录核对最后阶段和主机状态/);
+  assert.match(html, /在技术详情查看最后阶段和主机状态/);
   assert.doesNotMatch(html, /已完成状态修正/);
 });

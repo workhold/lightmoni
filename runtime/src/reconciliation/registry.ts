@@ -97,6 +97,16 @@ export class ReconciliationRegistry {
     return {machine_id:machine,providers:this.catalog(),resources,total:this.deps.db.get<any>('SELECT count(*) n FROM reconciliation_resources WHERE machine_id=?',machine)!.n,limit,offset};
   }
   request(machine: string) { this.deps.db.run('UPDATE reconciliation_resources SET next_attempt_at=? WHERE machine_id=?',this.at(),machine); }
+  observedJob(resource: string, generation: number, job: string) {
+    if(this.closed)return;
+    queueMicrotask(()=>{
+      if(this.closed)return;
+      try {
+        const changed=this.deps.db.run('UPDATE reconciliation_resources SET next_attempt_at=? WHERE id=? AND generation=? AND job_id=?',this.at(),resource,generation,job);
+        if(changed.changes)void this.tick().catch(()=>this.deps.logger.warn('Machine reconciliation needs attention'));
+      } catch { this.deps.logger.warn('Machine reconciliation needs attention'); }
+    });
+  }
   tick(): Promise<void> {
     if(this.closed)return Promise.resolve();
     if(this.inflight)return this.inflight;
