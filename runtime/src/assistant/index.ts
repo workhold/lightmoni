@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { attachmentMetadata, hydrateAttachments, parseAttachments } from "./attachments.js";
-import { sessionStatus } from "./session-status.js";
+import { sessionStatus, type SessionStatusEvent } from "./session-status.js";
 import type {
   Context,
   Dependencies,
@@ -587,8 +587,8 @@ export function registerAssistant(
       });
     }, "cannot read assistant usage details"),
   );
-  const statusForSession = (ctx: Context, session: Session) => {
-    const currentReview = (event: Event): boolean | undefined => {
+  const statusForSession = (ctx: Context, session: { id: string; events: readonly SessionStatusEvent[] }) => {
+    const currentReview = (event: SessionStatusEvent): boolean | undefined => {
       const value = event.data.value;
       if (!value || typeof value !== "object") return;
       const proposalID = value.proposal?.id ?? value.id ?? value.run?.id;
@@ -628,7 +628,7 @@ export function registerAssistant(
       const rawOffset = ctx.url.searchParams.get('offset') ?? '0';
       if (!/^\d{1,6}$/.test(rawOffset)) throw new AssistantError(400, 'invalid session offset');
       const offset = Number(rawOffset);
-      const reads = store.sessions(`session/${ctx.user.id}/`, archived, offset, 201);
+      const reads = store.sessionSummaries(`session/${ctx.user.id}/`, archived, offset, 201);
       const items = reads.slice(0, 200)
         .map((s) => ({ ...s, category: s.category ?? "", status: statusForSession(ctx, s), messages: null, events: null }));
       ctx.json({ items, next_offset: reads.length > items.length ? offset + items.length : null });

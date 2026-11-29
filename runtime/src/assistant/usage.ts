@@ -9,6 +9,10 @@ import {
   type Session,
 } from "./types.js";
 import { canonicalBase, normalize } from "./provider.js";
+import type { SessionStatusEvent } from "./session-status.js";
+
+type SessionSummary = Omit<Session, "messages" | "events"> & { events: SessionStatusEvent[] };
+
 export interface Billing {
   base_url: string;
   protocol: string;
@@ -287,15 +291,19 @@ export class Store {
     this.db.run(`INSERT INTO assistant_session_archive(session_key,archived_at) VALUES(?,?) ON CONFLICT(session_key) DO NOTHING`, id, this.now().toISOString());
     return this.archivedAt(id);
   }
-  sessions(prefix: string, archived?: boolean, offset = 0, limit = 200): Session[] {
+  private sessionPage(archived?: boolean): string {
     const archiveCondition = archived === undefined ? '' : archived ? 'AND a.archived_at IS NOT NULL' : 'AND a.archived_at IS NULL';
+    return `SELECT r.id,r.value,a.archived_at,COALESCE(json_extract(CAST(r.value AS TEXT),'$.updated_at'),'') AS updated_at
+      FROM assistant_records r LEFT JOIN assistant_session_archive a ON a.session_key=r.id
+      WHERE r.id>=? AND r.id<? ${archiveCondition}
+      ORDER BY updated_at DESC,r.id LIMIT ? OFFSET ?`;
+  }
+  sessions(prefix: string, archived?: boolean, offset = 0, limit = 200): Session[] {
     return this.db
       .all<{
         value: any;
         archived_at: string | null;
-      }>(`SELECT r.value,a.archived_at FROM assistant_records r LEFT JOIN assistant_session_archive a ON a.session_key=r.id
-        WHERE r.id>=? AND r.id<? ${archiveCondition}
-        ORDER BY COALESCE(json_extract(CAST(r.value AS TEXT),'$.updated_at'),'') DESC,r.id LIMIT ? OFFSET ?`, prefix, prefix+'\u{10ffff}', limit, offset)
+      }>(this.sessionPage(archived), prefix, prefix+'\u{10ffff}', limit, offset)
       .flatMap((row) => {
         try {
           const value = decode(row.value) as Session;
@@ -304,6 +312,44 @@ export class Store {
           return [];
         }
       });
+  }
+  sessionSummaries(prefix: string, archived: boolean, offset: number, limit: number): SessionSummary[] {
+    // The list and detail routes both identify the current turn by event order.
+    const rows = this.db.all<{ summary: string; archived_at: string | null; status_events: string }>(`
+      WITH page AS MATERIALIZED (${this.sessionPage(archived)}),
+      documents AS MATERIALIZED (
+        SELECT id, archived_at, updated_at, jsonb(CAST(value AS TEXT)) AS document FROM page
+      ), latest_turns AS MATERIALIZED (
+        SELECT documents.*, (
+          SELECT json_extract(event.value,'$.turn_id')
+          FROM json_each(document,'$.events') AS event
+          WHERE json_extract(event.value,'$.type')='user.message'
+          ORDER BY event.key DESC LIMIT 1
+        ) AS turn_id FROM documents
+      )
+      SELECT json_remove(document,'$.messages','$.events') AS summary, archived_at, (
+        SELECT json_group_array(
+          CASE WHEN json_extract(event.value,'$.type')='tool.result' THEN json(event.value)
+          ELSE json_object('type',json_extract(event.value,'$.type'),'turn_id',turn_id,'data',json_object())
+          END ORDER BY event.key
+        )
+        FROM json_each(document,'$.events') AS event
+        WHERE json_extract(event.value,'$.turn_id') IS turn_id AND (
+          json_extract(event.value,'$.type') IN ('user.message','turn.failed','turn.completed','turn.cancelled')
+          OR (json_extract(event.value,'$.type')='tool.result' AND json_extract(event.value,'$.data.status')='success')
+        )
+      ) AS status_events FROM latest_turns ORDER BY updated_at DESC,id`, prefix, prefix+'\u{10ffff}', limit, offset);
+    return rows.flatMap(({ summary, archived_at, status_events }) => {
+      try {
+        return [{
+          ...decode(summary),
+          ...(archived_at ? { archived_at } : {}),
+          events: JSON.parse(status_events) as SessionStatusEvent[],
+        }];
+      } catch {
+        return [];
+      }
+    });
   }
   record(record: UsageRecord): void {
     if (!record.id?.trim()) throw Error("assistant usage requires an ID");
