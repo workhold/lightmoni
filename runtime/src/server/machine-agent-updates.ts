@@ -34,6 +34,8 @@ export interface AgentUpdateStore extends Module {
   listReleases(): AgentRelease[];
   assistantPlan(machineID: string, input: AgentUpdateInput, actorID: string, signal: AbortSignal): Promise<AgentUpdate>;
   assistantGet(machineID: string, operationID: string): AgentUpdate;
+  assistantPlanRollout(machineIDs: string[], actorID: string, signal: AbortSignal): Promise<RolloutView>;
+  assistantGetRollout(rolloutID: string): RolloutView;
   list(machineID: string): AgentUpdate[];
   pending(machineID: string): { id: string; status: AgentUpdateStatus } | undefined;
   assertFree(machineID: string): void;
@@ -751,12 +753,7 @@ export function registerMachineAgentUpdates(deps: Dependencies, access: AgentUpd
       "cache-control": "private, no-store", vary: "Authorization", "x-lightmoni-sha256": file.sha256 });
     await pipeline(createReadStream(path), ctx.res, { signal: ctx.signal });
   }), { public: true });
-  router.get("/api/v1/agent-rollouts", access.safe(ctx => ctx.json(db.all<{id:string}>("SELECT id FROM agent_update_rollouts ORDER BY created_at DESC,rowid DESC LIMIT 50").map(value => rolloutView(value.id)))));
-  router.get("/api/v1/agent-rollouts/:rolloutId", access.safe(ctx => ctx.json(rolloutView(ctx.params.rolloutId))));
-  for (const action of ["plan", "start"] as const) router.post("/api/v1/agent-rollouts/" + action, access.safe(async ctx => {
-    deps.auth.requireAdmin(ctx);
-    const automatic = action === "start";
-    const input = fields(await ctx.body(), automatic ? ["machine_ids"] : ["machine_ids", "target_sha256", "credential_ids"]);
+  const createRollout = async (input: Record<string, any>, actor: string, signal: AbortSignal, automatic: boolean, start: boolean) => {
     if (!Array.isArray(input.machine_ids) || !input.machine_ids.length || input.machine_ids.length > 20
       || input.machine_ids.some((mid: any) => typeof mid !== "string") || new Set(input.machine_ids).size !== input.machine_ids.length) fail(400, "每批请选择 1–20 台不同主机");
     const target = automatic ? "" : catalog.get(string(input.target_sha256, "target_sha256", 64)).sha256;
@@ -768,13 +765,13 @@ export function registerMachineAgentUpdates(deps: Dependencies, access: AgentUpd
     const rolloutID = id();
     try {
       for (const mid of input.machine_ids) {
-        planned.push(await plan(mid, { action: "upgrade", target_sha256: target || undefined, credential_id: input.credential_ids?.[mid] }, ctx.user.id, ctx.signal, automatic ? "automatic" : "review"));
+        planned.push(await plan(mid, { action: "upgrade", target_sha256: target || undefined, credential_id: input.credential_ids?.[mid] }, actor, signal, automatic ? "automatic" : "review"));
       }
-      ctx.signal.throwIfAborted();
+      signal.throwIfAborted();
       db.transaction(() => {
-        if (automatic) for (const operation of planned) assertPlan(row(operation.machine_id, operation.id), true);
+        if (start) for (const operation of planned) assertPlan(row(operation.machine_id, operation.id), true);
         db.run("INSERT INTO agent_update_rollouts(id,status,target_sha256,created_at,created_by,updated_at) VALUES(?,?,?,?,?,?)",
-          rolloutID, automatic ? "running" : "awaiting_approval", target, at(), ctx.user.id, at());
+          rolloutID, start ? "running" : "awaiting_approval", target, at(), actor, at());
         planned.forEach((operation, position) => db.run("INSERT INTO agent_update_rollout_items(rollout_id,machine_id,update_id,position) VALUES(?,?,?,?)", rolloutID, operation.machine_id, operation.id, position));
       });
     } catch (error) {
@@ -783,8 +780,22 @@ export function registerMachineAgentUpdates(deps: Dependencies, access: AgentUpd
       }
       throw error;
     }
-    if (automatic) runRollout(rolloutID, ctx.user.id);
-    ctx.json(rolloutView(rolloutID), automatic ? 202 : 201);
+    if (start) runRollout(rolloutID, actor);
+    return rolloutView(rolloutID);
+  };
+  router.get("/api/v1/agent-rollouts", access.safe(ctx => {
+    deps.auth.requireAdmin(ctx);
+    ctx.json(db.all<{id:string}>("SELECT id FROM agent_update_rollouts ORDER BY created_at DESC,rowid DESC LIMIT 50").map(value => rolloutView(value.id)));
+  }));
+  router.get("/api/v1/agent-rollouts/:rolloutId", access.safe(ctx => {
+    deps.auth.requireAdmin(ctx);
+    ctx.json(rolloutView(ctx.params.rolloutId));
+  }));
+  for (const action of ["plan", "start"] as const) router.post("/api/v1/agent-rollouts/" + action, access.safe(async ctx => {
+    deps.auth.requireAdmin(ctx);
+    const start = action === 'start';
+    const input = fields(await ctx.body(), start ? ["machine_ids"] : ["machine_ids", "target_sha256", "credential_ids"]);
+    ctx.json(await createRollout(input, ctx.user.id, ctx.signal, start, start), start ? 202 : 201);
   }));
   for (const action of ["apply", "resume", "pause", "cancel"] as const) router.post("/api/v1/agent-rollouts/:rolloutId/" + action, access.safe(async ctx => {
     deps.auth.requireAdmin(ctx); const input = fields(await ctx.body(), ["apply", "resume"].includes(action) ? ["confirm"] : []);
@@ -827,6 +838,8 @@ export function registerMachineAgentUpdates(deps: Dependencies, access: AgentUpd
       : target.sha256 === agent_release.artifact_sha256 ? "current" : "update_available";
     return { agent_release, agent_update: { state, target_sha256: target?.sha256 ?? "", target_version: target?.version ?? "", last_status: last?.status ?? "", last_operation_id: last?.id ?? "" } };
   };
-  return { listReleases: () => catalog.list(), assistantPlan: (machineID, input, actorID, signal) => plan(machineID, input, actorID, signal, "assistant"), assistantGet: (machineID, operationID) => view(row(machineID, operationID)), list, pending, assertFree, machineState,
+  return { listReleases: () => catalog.list(), assistantPlan: (machineID, input, actorID, signal) => plan(machineID, input, actorID, signal, "assistant"), assistantGet: (machineID, operationID) => view(row(machineID, operationID)),
+    assistantPlanRollout: (machineIDs: string[], actorID: string, signal: AbortSignal) => createRollout({machine_ids:machineIDs},actorID,signal,true,false), assistantGetRollout: rolloutView,
+    list, pending, assertFree, machineState,
     async close() { controller.abort(); await Promise.allSettled([...running.values(), ...rolloutWorkers.values()]); } };
 }

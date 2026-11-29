@@ -78,6 +78,51 @@
   opacity: 1;
 }
 
+.lm-assistant-history-controls,
+.lm-assistant-history-selection,
+.lm-assistant-history-pagination {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.lm-assistant-history-views {
+  display: flex;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 8px;
+  background: var(--assistant-hover, var(--lm-raised));
+}
+
+.lm-assistant-history-views button {
+  min-height: 30px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 6px;
+  color: var(--lm-muted);
+  background: transparent;
+  cursor: pointer;
+  font: inherit;
+}
+
+.lm-assistant-history-views button[aria-pressed='true'] {
+  background: var(--lm-surface);
+  color: var(--lm-text);
+  font-weight: 600;
+}
+
+.lm-assistant-history-selection {
+  padding: 4px 5px 4px 8px;
+  border: 1px solid var(--assistant-border, var(--lm-border));
+  border-radius: 8px;
+}
+
+.lm-assistant-session-select { flex: none; margin-inline: 8px 0; }
+
+.lm-assistant-native-preview { max-height: 48vh; overflow: auto; margin-block: 8px 16px; }
+
 .lm-assistant-history-list {
   flex: 1;
   min-height: 0;

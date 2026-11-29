@@ -21,7 +21,7 @@ export function agentUpdateReviewable(record: AgentUpdate): boolean {
 }
 
 export function agentUpdateToolValue(name: string, value: unknown): AgentUpdate | undefined {
-  return ['propose_agent_update', 'get_agent_update'].includes(name) ? agentUpdateRecord(value) : undefined;
+  return ['propose_agent_update', 'get_agent_update'].includes(name) ? agentUpdateRecord(object(value) ? value.update ?? value : value) : undefined;
 }
 
 const updateStagePercent: Record<string, number> = { ready: 10, starting: 15, accepted: 25, preparing: 40, switching: 60, verifying: 80, waiting_confirmation: 80 };

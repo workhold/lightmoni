@@ -37,3 +37,18 @@ test("AI update tools reject members, command injection fields, and unpinned rel
   ]) await assert.rejects(tools[1].execute(input, signal, admin));
   assert.equal(invoked, 0);
 });
+
+test('assistant rollout tools read and prepare records without exposing any approval action', async () => {
+  const prepared={id:'rollout-1',status:'awaiting_approval',items:[{machine_id:'m1'}]};
+  const store:AgentUpdateAssistantStore={listReleases:()=>[],assistantPlan:async()=>({}),assistantGet:()=>({}),
+    assistantPlanRollout:async(ids,actor)=>{assert.deepEqual(ids,['m1']);assert.equal(actor,'admin');return prepared;},
+    assistantGetRollout:id=>{assert.equal(id,prepared.id);return prepared;}};
+  const tools=agentUpdateTools(store), actor={id:'admin',role:'admin'}, signal=new AbortController().signal;
+  const plan=tools.find(tool=>tool.name==='propose_agent_rollout')!;
+  const read=tools.find(tool=>tool.name==='get_agent_rollout')!;
+  assert.equal(plan.effect,'draft');
+  assert.equal(read.effect,'read');
+  assert.deepEqual(await plan.execute({machine_ids:['m1']},signal,actor),prepared);
+  assert.deepEqual(await read.execute({rollout_id:prepared.id},signal,actor),prepared);
+  await assert.rejects(plan.execute({machine_ids:['m1'],confirm:true},signal,actor),/invalid input/);
+});

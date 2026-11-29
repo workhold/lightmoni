@@ -603,10 +603,16 @@ export function registerAssistant(
           return options.machines.assistantDeployment(proposalID).status === "awaiting_approval";
         if (event.data.tool === "propose_agent_update" && options.machines?.agentUpdates && typeof value.id === "string" && typeof value.machine_id === "string")
           return options.machines.agentUpdates.assistantGet(value.machine_id, value.id).status === "awaiting_approval";
+        if (event.data.tool === "propose_agent_rollout" && options.machines?.agentUpdates?.assistantGetRollout && typeof proposalID === 'string')
+          return options.machines.agentUpdates.assistantGetRollout(proposalID).status === 'awaiting_approval';
         if (event.data.tool === "propose_service_deployment" && options.deployments && typeof proposalID === "string")
           return options.deployments.assistantDeployment(proposalID).status === "awaiting_approval";
         if (event.data.tool === "propose_service_target_repair" && options.deployments && typeof proposalID === "string")
           return options.deployments.assistantTargetRepair(proposalID, ctx.user.id).status === "awaiting_approval";
+        if (event.data.tool === 'propose_task_action' && taskProposals && typeof proposalID === 'string') {
+          const proposal=taskProposals.get(ctx.user,proposalID);
+          return proposal.status==='awaiting_approval'&&Date.parse(proposal.expires_at)>deps.now().getTime();
+        }
         if (event.data.tool === "propose_operations_action" && options.operations && typeof proposalID === "string") {
           const run = options.operations.getRun(proposalID);
           return run.state === "awaiting_approval" && Date.parse(run.expires_at) > deps.now().getTime();
@@ -618,12 +624,33 @@ export function registerAssistant(
   deps.router.get(
     route + "/sessions",
     safe((ctx) => {
-      const items = store
-        .sessions(`session/${ctx.user.id}/`)
+      const archived = ctx.url.searchParams.get('archived') === '1';
+      const rawOffset = ctx.url.searchParams.get('offset') ?? '0';
+      if (!/^\d{1,6}$/.test(rawOffset)) throw new AssistantError(400, 'invalid session offset');
+      const offset = Number(rawOffset);
+      const reads = store.sessions(`session/${ctx.user.id}/`, archived, offset, 201);
+      const items = reads.slice(0, 200)
         .map((s) => ({ ...s, category: s.category ?? "", status: statusForSession(ctx, s), messages: null, events: null }));
-      ctx.json({ items });
+      ctx.json({ items, next_offset: reads.length > items.length ? offset + items.length : null });
     }, "cannot list assistant sessions"),
   );
+  deps.router.post(route + '/sessions/archive', safe(async (ctx) => {
+    const input = await body(ctx, ['session_ids', 'archived'], 16 << 10);
+    if (typeof input.archived !== 'boolean' || !Array.isArray(input.session_ids) || !input.session_ids.length || input.session_ids.length > 200
+      || input.session_ids.some((id: unknown) => typeof id !== 'string' || !/^[a-f0-9]{32}$/.test(id)))
+      throw new AssistantError(400, 'invalid session archive selection');
+    const items: Array<{id: string; archived_at: string}> = [];
+    const skipped: Array<{id: string; reason: 'running' | 'unavailable'}> = [];
+    deps.db.transaction(() => {
+      for (const sessionID of new Set<string>(input.session_ids)) {
+        const sessionKey = key(ctx.user.id, sessionID);
+        if (!store.hasRecord(sessionKey)) skipped.push({id: sessionID, reason: 'unavailable'});
+        else if (active.has(sessionKey)) skipped.push({id: sessionID, reason: 'running'});
+        else items.push({id: sessionID, archived_at: store.setArchived(sessionKey, input.archived)});
+      }
+    });
+    ctx.json({items, skipped});
+  }, 'cannot update assistant session archive'));
   deps.router.post(
     route + "/sessions",
     safe(async (ctx) => {
@@ -768,7 +795,8 @@ export function registerAssistant(
     safe(
       (ctx) => {
         const value = session(ctx);
-        ctx.json({ ...publicSession(value), status: statusForSession(ctx, value) });
+        const archivedAt = store.archivedAt(key(ctx.user.id, value.id));
+        ctx.json({ ...publicSession(value), ...(archivedAt ? {archived_at: archivedAt} : {}), status: statusForSession(ctx, value) });
       },
       "cannot read assistant session",
     ),

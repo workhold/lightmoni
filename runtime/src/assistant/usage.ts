@@ -243,7 +243,10 @@ export class Store {
     readonly now: () => Date,
   ) {
     db.exec(
-      "CREATE TABLE IF NOT EXISTS assistant_records(id TEXT PRIMARY KEY,value BLOB NOT NULL); CREATE TABLE IF NOT EXISTS assistant_usage(id TEXT PRIMARY KEY,timestamp_seconds INTEGER NOT NULL,timestamp_nanos INTEGER NOT NULL,value BLOB NOT NULL); CREATE INDEX IF NOT EXISTS assistant_usage_timestamp ON assistant_usage(timestamp_seconds,timestamp_nanos,id);",
+      `CREATE TABLE IF NOT EXISTS assistant_records(id TEXT PRIMARY KEY,value BLOB NOT NULL);
+       CREATE TABLE IF NOT EXISTS assistant_session_archive(session_key TEXT PRIMARY KEY REFERENCES assistant_records(id) ON DELETE CASCADE,archived_at TEXT NOT NULL);
+       CREATE TABLE IF NOT EXISTS assistant_usage(id TEXT PRIMARY KEY,timestamp_seconds INTEGER NOT NULL,timestamp_nanos INTEGER NOT NULL,value BLOB NOT NULL);
+       CREATE INDEX IF NOT EXISTS assistant_usage_timestamp ON assistant_usage(timestamp_seconds,timestamp_nanos,id);`,
     );
   }
   get<T = any>(id: string): T | undefined {
@@ -270,14 +273,33 @@ export class Store {
       prefix,
     );
   }
-  sessions(prefix: string): Session[] {
+  hasRecord(id: string): boolean {
+    return !!this.db.get('SELECT 1 FROM assistant_records WHERE id=?', id);
+  }
+  archivedAt(id: string): string {
+    return this.db.get<{archived_at: string}>('SELECT archived_at FROM assistant_session_archive WHERE session_key=?', id)?.archived_at ?? '';
+  }
+  setArchived(id: string, archived: boolean): string {
+    if (!archived) {
+      this.db.run('DELETE FROM assistant_session_archive WHERE session_key=?', id);
+      return '';
+    }
+    this.db.run(`INSERT INTO assistant_session_archive(session_key,archived_at) VALUES(?,?) ON CONFLICT(session_key) DO NOTHING`, id, this.now().toISOString());
+    return this.archivedAt(id);
+  }
+  sessions(prefix: string, archived?: boolean, offset = 0, limit = 200): Session[] {
+    const archiveCondition = archived === undefined ? '' : archived ? 'AND a.archived_at IS NOT NULL' : 'AND a.archived_at IS NULL';
     return this.db
       .all<{
         value: any;
-      }>(`SELECT value FROM assistant_records WHERE substr(id,1,?)=? ORDER BY COALESCE(json_extract(CAST(value AS TEXT),'$.updated_at'),'') DESC,id LIMIT 200`, prefix.length, prefix)
+        archived_at: string | null;
+      }>(`SELECT r.value,a.archived_at FROM assistant_records r LEFT JOIN assistant_session_archive a ON a.session_key=r.id
+        WHERE r.id>=? AND r.id<? ${archiveCondition}
+        ORDER BY COALESCE(json_extract(CAST(r.value AS TEXT),'$.updated_at'),'') DESC,r.id LIMIT ? OFFSET ?`, prefix, prefix+'\u{10ffff}', limit, offset)
       .flatMap((row) => {
         try {
-          return [decode(row.value)];
+          const value = decode(row.value) as Session;
+          return [{...value, ...(archived !== undefined && row.archived_at ? {archived_at: row.archived_at} : {})}];
         } catch {
           return [];
         }

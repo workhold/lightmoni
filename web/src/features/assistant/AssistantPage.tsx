@@ -12,7 +12,7 @@ import '@ant-design/x-markdown/themes/light.css';
 import '@ant-design/x-markdown/themes/dark.css';
 import {useAppearance} from '../../shared/appearance';
 import { App, Alert, AutoComplete, Button, Checkbox, Collapse, Drawer, Input, Modal, Popconfirm, Popover, Select, Space, Spin, Table, Tag, Tooltip } from '../../shared/ui';
-import { api } from '../../shared/api';
+import { api, post } from '../../shared/api';
 import {boundedMonitoringContext} from '../../shared/assistant-context';
 import type { CatalogTable, QueryResponse, TimeRange, User } from '../../shared/types';
 import { streamTurn, fetchSession, TurnStreamError } from './client';
@@ -25,6 +25,7 @@ import WorkbenchInspector,{type WorkbenchTab} from './WorkbenchInspector';
 import {agentUpdateToolValue} from './agent-update-progress';
 import AlertProposalProgress from './AlertProposalProgress';
 import TargetRepairProgress from './TargetRepairProgress';
+import NativeApproval, {nativeApprovalRef} from './NativeApproval';
 import AssistantComposer, { type ComposerCommand, type ComposerInput } from './AssistantComposer';
 import type { AssistantConfig, AssistantContext, AssistantEvent, AssistantSession, Attachment, CodeTaskResult, DashboardDraft, DraftPanel, ToolTrace, TurnView } from './types';
 import './assistant.css';
@@ -110,6 +111,7 @@ function toolLabelMap(t:Translator=chinese): Record<string,string> {
     list_alert_rules: t("查询告警规则","Find alert rules"), get_alert_rule: t("读取告警规则","Read alert rule"), list_alert_silences: t("查询静默窗口","Find silence windows"), get_alert_silence: t("读取静默窗口","Read silence window"), list_alert_groups: t("查询告警组","Find alert groups"), get_alert_proposal: t("核验告警提案","Verify alert proposal"), propose_alert_change: t("准备告警变更","Prepare alert change"),
     list_services:t('查询服务目录','Find services'),list_service_details:t('读取服务目标和制品','Read service targets and artifacts'),check_service_target:t('检查主机部署条件','Check host deployment prerequisites'),get_service_deployment:t('读取服务部署','Read service deployment'),get_service_deployment_events:t('读取部署事件','Read deployment events'),propose_service_deployment:t('准备服务部署计划','Prepare service deployment plan'),
     propose_service_target_repair:t('准备服务目标修正','Prepare service target repair'),get_service_target_repair:t('核对服务目标修正','Verify service target repair'),
+    propose_agent_rollout:t('准备 Agent 升级批次','Prepare Agent upgrade rollout'),get_agent_rollout:t('读取 Agent 升级批次','Read Agent upgrade rollout'),
     list_agent_releases:t('查询 Agent 版本','Find Agent releases'),get_agent_update:t('读取 Agent 更新','Read Agent update'),scan_sdk_instrumentation:t('扫描 SDK 插桩','Scan SDK instrumentation'),propose_sdk_instrumentation:t('准备 SDK 插桩方案','Prepare SDK instrumentation plan'),
     list_operations_resources:t('查询运维资源','Find operations resources'),get_operations_run:t('读取运维执行','Read operations run'),propose_operations_action:t('准备运维操作','Prepare operations action'),
     list_tasks:t('查询任务','Find tasks'),get_task:t('读取任务','Read task'),list_task_runs:t('查询任务执行','Find task runs'),get_task_run:t('读取任务执行','Read task run'),get_task_proposal:t('读取任务提案','Read task proposal'),propose_task_action:t('准备任务操作','Prepare task action'),
@@ -215,6 +217,8 @@ function ToolProgress({ turn, onDraft, canUseCodeTasks, canApproveAgentUpdate }:
       return <TargetRepairProgress key={tool.callId} tool={tool} canApprove={canApproveAgentUpdate}/>;
     const agentUpdate = agentUpdateToolValue(tool.name, tool.result);
     if (agentUpdate) return <AgentUpdateProgress key={tool.callId} value={agentUpdate} canApprove={canApproveAgentUpdate} />;
+    const native = tool.status==='success' ? nativeApprovalRef(tool.name,tool.result) : undefined;
+    if (native && canApproveAgentUpdate) return <NativeApproval key={tool.callId} reference={native} canApprove/>;
     const result = tool.result as { draft?: DashboardDraft; error?: string;id?:string;machine_id?:string;status?:string;review_url?:string } | undefined;
     const input=tool.input as {machine_id?:string;sql?:string} | undefined;
     const badges=toolSummary(tool.name,tool.result,t);
@@ -227,7 +231,7 @@ function reviewRequired(value:unknown,depth=0):boolean{
   if(!value||typeof value!=='object'||depth>3)return false;
   if(Array.isArray(value))return value.some(item=>reviewRequired(item,depth+1));
   const record=value as Record<string,unknown>;
-  return record.status==='awaiting_approval'||record.state==='awaiting_approval'||['proposal','plan','result'].some(key=>reviewRequired(record[key],depth+1));
+  return record.status==='awaiting_approval'||record.state==='awaiting_approval'||['proposal','plan','run','deployment','rollout','result'].some(key=>reviewRequired(record[key],depth+1));
 }
 
 function ToolActivity({turn,onDraft,canUseCodeTasks,canApproveAgentUpdate}:{turn:TurnView;onDraft:(draft:DashboardDraft,range?:TimeRange)=>void;canUseCodeTasks:boolean;canApproveAgentUpdate:boolean}){
@@ -241,12 +245,18 @@ function ToolActivity({turn,onDraft,canUseCodeTasks,canApproveAgentUpdate}:{turn
     return()=>window.clearInterval(timer);
   },[running]);
   if(!turn.tools.length)return null;
-  const attention=turn.tools.some(tool=>(tool.name==='draft_dashboard'&&!!(tool.result as {draft?:unknown}|undefined)?.draft)||reviewRequired(tool.result));
-  const failedStep=turn.tools.some(tool=>tool.status==='error');
+  const inline=turn.tools.filter(tool=>!!agentUpdateToolValue(tool.name,tool.result) || canApproveAgentUpdate&&tool.status==='success'&&!!nativeApprovalRef(tool.name,tool.result));
+  const traces=turn.tools.filter(tool=>!inline.includes(tool));
+  const attention=traces.some(tool=>(tool.name==='draft_dashboard'&&!!(tool.result as {draft?:unknown}|undefined)?.draft)||reviewRequired(tool.result));
+  const failedStep=traces.some(tool=>tool.status==='error');
   const open=manual??(turn.status==='running'||turn.status==='failed'||attention);
   const elapsed=formatElapsed(turn.startedAt,turn.endedAt,now);
-  const label=running?t(`正在执行 ${turn.tools.length} 项操作`,`Working on ${turn.tools.length} steps`):attention?t(`${turn.tools.length} 项操作需要查看`,`${turn.tools.length} steps need review`):failedStep||turn.status==='failed'?t(`${turn.tools.length} 项操作 · 含失败`,`${turn.tools.length} steps · includes a failure`):t(`已完成 ${turn.tools.length} 项操作`,`Completed ${turn.tools.length} steps`);
-  return <div className="lm-assistant-activity"><button type="button" className="lm-assistant-activity-trigger" aria-expanded={open} onClick={()=>setManual(!open)}><span className={`lm-assistant-activity-indicator ${failedStep?'failed':turn.status}`} aria-hidden="true"/><span>{label}</span>{elapsed&&<span className="lm-assistant-activity-elapsed">{elapsed}</span>}<span className="lm-assistant-activity-chevron" aria-hidden="true">⌄</span></button>{open&&<div className="lm-assistant-activity-content">{running&&<ol className="lm-assistant-tool-rows" aria-label={t('工具执行进度','Tool progress')}>{turn.tools.map(tool=><li key={tool.callId} className={`lm-assistant-tool-row ${tool.status}`}><span className={`lm-assistant-tool-dot ${tool.status}`} aria-hidden="true"/><span className="lm-assistant-tool-row-name">{toolLabel(tool.name,t)}</span><span className="lm-assistant-tool-row-elapsed">{formatElapsed(tool.startedAt,tool.endedAt,now)}</span></li>)}</ol>}<ToolProgress turn={turn} onDraft={onDraft} canUseCodeTasks={canUseCodeTasks} canApproveAgentUpdate={canApproveAgentUpdate}/></div>}</div>;
+  const count=traces.length;
+  const label=running?t(`正在执行 ${count} 项操作`,`Working on ${count} steps`):attention?t(`${count} 项操作需要查看`,`${count} steps need review`):failedStep||turn.status==='failed'?t(`${count} 项操作 · 含失败`,`${count} steps · includes a failure`):t(`已完成 ${count} 项操作`,`Completed ${count} steps`);
+  return <>
+    {!!inline.length&&<ToolProgress turn={{...turn,tools:inline}} onDraft={onDraft} canUseCodeTasks={canUseCodeTasks} canApproveAgentUpdate={canApproveAgentUpdate}/>}
+    {!!count&&<div className="lm-assistant-activity"><button type="button" className="lm-assistant-activity-trigger" aria-expanded={open} onClick={()=>setManual(!open)}><span className={`lm-assistant-activity-indicator ${failedStep?'failed':turn.status}`} aria-hidden="true"/><span>{label}</span>{elapsed&&<span className="lm-assistant-activity-elapsed">{elapsed}</span>}<span className="lm-assistant-activity-chevron" aria-hidden="true">⌄</span></button>{open&&<div className="lm-assistant-activity-content">{running&&<ol className="lm-assistant-tool-rows" aria-label={t('工具执行进度','Tool progress')}>{traces.map(tool=><li key={tool.callId} className={`lm-assistant-tool-row ${tool.status}`}><span className={`lm-assistant-tool-dot ${tool.status}`} aria-hidden="true"/><span className="lm-assistant-tool-row-name">{toolLabel(tool.name,t)}</span><span className="lm-assistant-tool-row-elapsed">{formatElapsed(tool.startedAt,tool.endedAt,now)}</span></li>)}</ol>}<ToolProgress turn={{...turn,tools:traces}} onDraft={onDraft} canUseCodeTasks={canUseCodeTasks} canApproveAgentUpdate={canApproveAgentUpdate}/></div>}</div>}
+  </>;
 }
 
 function RunStatus({ turn, recovering, stopping, onStop }: { turn?: TurnView; recovering: boolean; stopping: boolean; onStop: () => void }) {
@@ -381,6 +391,19 @@ export function AssistantPanel({ compact = false, initialContext, initialPrompt,
   const [catalogUnavailable, setCatalogUnavailable] = useState(false);
   const [catalogRefresh, setCatalogRefresh] = useState(0);
   const [sessions, setSessions] = useState<AssistantSession[]>([]);
+  const [archivedView, setArchivedView] = useState(false);
+  const [archives, setArchives] = useState<AssistantSession[]>([]);
+  const [archiveOffset, setArchiveOffset] = useState(0);
+  const [nextArchiveOffset, setNextArchiveOffset] = useState<number | null>(null);
+  const [archiveRefresh, setArchiveRefresh] = useState(0);
+  const [archiveLoading, setArchiveLoading] = useState(false);
+  const [archiveError, setArchiveError] = useState('');
+  const [selectingHistory, setSelectingHistory] = useState(false);
+  const [checkedSessions, setCheckedSessions] = useState<string[]>([]);
+  const [archiving, setArchiving] = useState(false);
+  const archiveWork = useRef(false);
+  const archiveRevision = useRef(0);
+  const [openedSession, setOpenedSession] = useState<AssistantSession>();
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [events, setEvents] = useState<AssistantEvent[]>([]);
   const [sessionStatus, setSessionStatus] = useState<AssistantSession['status']>();
@@ -445,11 +468,30 @@ export function AssistantPanel({ compact = false, initialContext, initialPrompt,
   void queueVersion;
 
   async function refreshSessions(signal?: AbortSignal) {
+    const revision = archiveRevision.current;
     const data = await api<{ items: AssistantSession[] }>('/assistant/sessions', { signal });
-    if (signal?.aborted) return;
+    if (signal?.aborted || revision !== archiveRevision.current) return;
     setSessions(data.items);
     setRunningIds(data.items.filter(item => item.status === 'running').map(item => item.id));
   }
+  useEffect(() => {
+    if (!archivedView) return;
+    const controller = new AbortController();
+    const revision = archiveRevision.current;
+    setArchiveLoading(true);
+    setArchiveError('');
+    void api<{items: AssistantSession[]; next_offset: number | null}>(`/assistant/sessions?archived=1&offset=${archiveOffset}`, {signal: controller.signal})
+      .then(result => {
+        if (controller.signal.aborted || revision !== archiveRevision.current) return;
+        setArchives(result.items);
+        setNextArchiveOffset(result.next_offset);
+      }).catch(problem => {
+        if (!controller.signal.aborted) setArchiveError(errorText(problem,t));
+      }).finally(() => {
+        if (!controller.signal.aborted) setArchiveLoading(false);
+      });
+    return () => controller.abort();
+  }, [archivedView, archiveOffset, archiveRefresh, t]);
   useEffect(() => {
     const controller = new AbortController();
     const { signal } = controller;
@@ -559,7 +601,7 @@ export function AssistantPanel({ compact = false, initialContext, initialPrompt,
       selectedSession.current = id;
       setSessionId(id);
       applySessionSnapshot(session);
-      setSessions(previous => previous.some(item => item.id === id) ? previous : [{ ...session, events: null, messages: null }, ...previous]);
+      if (!session.archived_at) setSessions(previous => previous.some(item => item.id === id) ? previous : [{ ...session, events: null, messages: null }, ...previous]);
       setSelectedArtifact(undefined);
       if (changed) {
         const draft = drafts.current.get(id);
@@ -584,6 +626,7 @@ export function AssistantPanel({ compact = false, initialContext, initialPrompt,
     const events = [...stored, ...(eventCache.current.get(session.id) ?? []).filter(event => event.sequence > lastStored)];
     eventCache.current.set(session.id, events);
     if (selectedSession.current === session.id) {
+      setOpenedSession({...session, messages: null, events: null});
       setEvents(events);
       setSessionStatus(session.status);
     }
@@ -749,7 +792,7 @@ export function AssistantPanel({ compact = false, initialContext, initialPrompt,
 
   function openSettings() { navigate('/admin?tab=models'); }
 
-  const selectedSessionData=sessions.find(session=>session.id===sessionId);
+  const selectedSessionData=sessions.find(session=>session.id===sessionId) ?? archives.find(session=>session.id===sessionId) ?? (openedSession?.id===sessionId ? openedSession : undefined);
   const recoveringNow=!!sessionId&&recoveringIds.includes(sessionId);
   const runningTurn=sessionRunning?turns.filter(turn=>turn.status==='running').at(-1):undefined;
   function openDraft(value: DashboardDraft, analysisRange?: TimeRange) {
@@ -925,28 +968,68 @@ export function AssistantPanel({ compact = false, initialContext, initialPrompt,
     finally{setRenamingCategory(false);}
   }
   async function updateSessionCategory(id:string,category:string){
-    try { await api(`/assistant/sessions/${encodeURIComponent(id)}`,{method:"PATCH",body:JSON.stringify({category})}); setSessions(previous=>previous.map(session=>session.id===id?{...session,category}:session)); }
+    try { await api(`/assistant/sessions/${encodeURIComponent(id)}`,{method:"PATCH",body:JSON.stringify({category})}); updateHistoryMetadata(id,{category}); }
     catch(problem){ setError(errorText(problem,t)); void message.error(errorText(problem,t)); }
   }
   async function updateSessionTitle(id:string,title:string){
     const normalized=title.trim();
     if(!normalized)return;
-    try { await api(`/assistant/sessions/${encodeURIComponent(id)}`,{method:"PATCH",body:JSON.stringify({title:normalized})}); setSessions(previous=>previous.map(session=>session.id===id?{...session,title:normalized}:session)); }
+    try { await api(`/assistant/sessions/${encodeURIComponent(id)}`,{method:"PATCH",body:JSON.stringify({title:normalized})}); updateHistoryMetadata(id,{title:normalized}); }
     catch(problem){ setError(errorText(problem,t)); void message.error(errorText(problem,t)); }
+  }
+  function updateHistoryMetadata(id: string, change: Partial<AssistantSession>) {
+    const patch = (session: AssistantSession) => session.id === id ? {...session,...change} : session;
+    setSessions(previous=>previous.map(patch));
+    setArchives(previous=>previous.map(patch));
+    setOpenedSession(previous=>previous ? patch(previous) : previous);
   }
   async function deleteSession(id:string){
     setDeletingIds(previous=>[...new Set([...previous,id])]);
-    try { await api(`/assistant/sessions/${encodeURIComponent(id)}`,{method:"DELETE"}); setSessions(previous=>previous.filter(session=>session.id!==id)); eventCache.current.delete(id); queuedTurns.current.delete(id); if(selectedSession.current===id)newConversation(); drafts.current.delete(id); void message.success(t("对话已删除","Conversation deleted")); }
+    try { await api(`/assistant/sessions/${encodeURIComponent(id)}`,{method:"DELETE"}); setSessions(previous=>previous.filter(session=>session.id!==id)); setArchives(previous=>previous.filter(session=>session.id!==id)); eventCache.current.delete(id); queuedTurns.current.delete(id); if(selectedSession.current===id)newConversation(); drafts.current.delete(id); void message.success(t("对话已删除","Conversation deleted")); }
     catch(problem){ setError(errorText(problem,t)); void message.error(errorText(problem,t)); }
     finally { setDeletingIds(previous=>previous.filter(value=>value!==id)); }
   }
+  function resetHistorySelection() {
+    setSelectingHistory(false);
+    setCheckedSessions([]);
+  }
+  function toggleHistorySelection(id: string, checked: boolean) {
+    setCheckedSessions(previous=>checked ? [...new Set([...previous,id])] : previous.filter(value=>value!==id));
+  }
+  async function archiveSelection(ids: string[], archived: boolean) {
+    if (!ids.length || archiveWork.current) return;
+    archiveWork.current=true;
+    setArchiving(true);
+    ++archiveRevision.current;
+    try {
+      const result=await post<{items: {id: string; archived_at: string}[]; skipped: {id: string; reason: string}[]}>('/assistant/sessions/archive', {session_ids:ids,archived});
+      ++archiveRevision.current;
+      const applied=new Map(result.items.map(item=>[item.id,item.archived_at]));
+      const moved=(archived ? sessions : archives).filter(session=>applied.has(session.id)).map(session=>({...session,archived_at:applied.get(session.id)||undefined}));
+      setSessions(previous=>archived ? previous.filter(session=>!applied.has(session.id)) : [...moved,...previous.filter(session=>!applied.has(session.id))]);
+      setArchives(previous=>archived ? previous : previous.filter(session=>!applied.has(session.id)));
+      setOpenedSession(previous=>previous && applied.has(previous.id) ? {...previous,archived_at:applied.get(previous.id)||undefined} : previous);
+      resetHistorySelection();
+      if (archivedView) {setArchiveOffset(0);setArchiveRefresh(value=>value+1);}
+      if (result.items.length) void message.success(archived ? t(`已归档 ${result.items.length} 个对话`, `Archived ${result.items.length} conversations`) : t(`已恢复 ${result.items.length} 个对话`, `Restored ${result.items.length} conversations`));
+      if (result.skipped.length) void message.warning(t(`${result.skipped.length} 个对话正在响应或已不可用`, `${result.skipped.length} conversations are responding or unavailable`));
+      void refreshSessions(AbortSignal.timeout(10000)).catch(()=>{});
+    } catch (problem) {
+      void message.error(errorText(problem,t));
+    } finally {
+      archiveWork.current=false;
+      setArchiving(false);
+    }
+  }
   function historyContent() {
     const needle = search.trim().toLowerCase();
-    const visible=sessions.filter(session=>session.title.toLowerCase().includes(needle)||categoryLabel(session.category).toLowerCase().includes(needle));
+    const visible=(archivedView ? archives : sessions).filter(session=>session.title.toLowerCase().includes(needle)||categoryLabel(session.category).toLowerCase().includes(needle));
     const groups=[...new Set(visible.map(session=>session.category?.trim()||""))].sort((a,b)=>Number(!a)-Number(!b)||a.localeCompare(b));
+    const selectable=visible.filter(session=>session.status!=='running'&&!runningIds.includes(session.id)&&!deletingIds.includes(session.id)).map(session=>session.id);
+    const checked=selectable.filter(id=>checkedSessions.includes(id));
     return <div className="lm-assistant-history">
       <div className="lm-assistant-history-actions">
-        <Button icon={<PlusOutlined />} aria-label={t('新对话', 'New conversation')} disabled={creating} onClick={() => newConversation()}>{t('新对话', 'New conversation')}</Button>
+        <Button icon={<PlusOutlined />} aria-label={t('新对话', 'New conversation')} disabled={creating||archiving} onClick={() => {resetHistorySelection();setArchivedView(false);newConversation();}}>{t('新对话', 'New conversation')}</Button>
         <Popover trigger="click" placement="bottomRight" content={<label className="lm-assistant-category-picker">
           <span>{t('新对话分类', 'New conversation category')}</span>
           <CategoryField className="lm-assistant-category-input" value={newCategory} options={categoryOptions} disabled={creating} onCommit={setNewCategory}
@@ -955,8 +1038,20 @@ export function AssistantPanel({ compact = false, initialContext, initialPrompt,
           <Button type="text" icon={<FolderOutlined />} aria-label={t('设置新对话分类', 'Set new conversation category')} title={newCategory || t('设置新对话分类', 'Set new conversation category')} />
         </Popover>
       </div>
-      <Input allowClear prefix={<SearchOutlined aria-hidden="true" />} aria-label={t('搜索对话', 'Search conversations')} placeholder={t('搜索对话', 'Search conversations')} value={search} onChange={event=>setSearch(event.target.value)} className="lm-assistant-history-search" />
-      <div className="lm-assistant-history-list">
+      <div className="lm-assistant-history-controls">
+        <div className="lm-assistant-history-views" role="group" aria-label={t('会话列表','Conversation lists')}>
+          <button type="button" aria-pressed={!archivedView} disabled={archiving} onClick={()=>{resetHistorySelection();setArchivedView(false);}}>{t('对话','Conversations')}</button>
+          <button type="button" aria-pressed={archivedView} disabled={archiving} onClick={()=>{resetHistorySelection();setArchivedView(true);}}>{t('归档','Archived')}</button>
+        </div>
+        <Button type="text" size="small" aria-pressed={selectingHistory} disabled={archiving||(!selectingHistory&&!selectable.length)} onClick={()=>{if(selectingHistory)resetHistorySelection();else setSelectingHistory(true);}}>{selectingHistory?t('取消多选','Cancel selection'):t('多选','Select')}</Button>
+      </div>
+      <Input allowClear prefix={<SearchOutlined aria-hidden="true" />} aria-label={t('搜索对话', 'Search conversations')} placeholder={t('搜索对话', 'Search conversations')} value={search} disabled={archiving} onChange={event=>{setCheckedSessions([]);setSearch(event.target.value);}} className="lm-assistant-history-search" />
+      {selectingHistory&&<div className="lm-assistant-history-selection">
+        <Checkbox indeterminate={!!checked.length&&checked.length<selectable.length} checked={!!selectable.length&&checked.length===selectable.length} disabled={archiving||!selectable.length} onChange={event=>setCheckedSessions(event.target.checked?selectable:[])}>{t('全选本页','Select page')}</Checkbox>
+        <Button type="primary" size="small" loading={archiving} disabled={!checked.length} onClick={()=>void archiveSelection(checked,!archivedView)}>{archivedView?t(`恢复 ${checked.length}`,`Restore ${checked.length}`):t(`归档 ${checked.length}`,`Archive ${checked.length}`)}</Button>
+      </div>}
+      <div className="lm-assistant-history-list" aria-busy={archivedView&&archiveLoading}>
+      {archivedView&&archiveError&&<Alert showIcon type="warning" title={archiveError} action={<Button size="small" onClick={()=>setArchiveRefresh(value=>value+1)}>{t('重试','Retry')}</Button>}/>}
       {groups.map(category=>{
         const items=visible.filter(session=>(session.category?.trim()||"")===category);
         return <section className="lm-assistant-history-group" key={category||"uncategorized"}>
@@ -965,6 +1060,7 @@ export function AssistantPanel({ compact = false, initialContext, initialPrompt,
             const status=runningIds.includes(session.id)?'running':session.status;
             const deleting=deletingIds.includes(session.id), running=status==='running';
             return <div className={`lm-assistant-session-row ${sessionId===session.id?'active':''}`} key={session.id}>
+              {selectingHistory&&<Checkbox className="lm-assistant-session-select" aria-label={t(`选择 ${session.title}`,`Select ${session.title}`)} checked={checkedSessions.includes(session.id)} disabled={archiving||deleting||running} onChange={event=>toggleHistorySelection(session.id,event.target.checked)}/>}
               <button type="button" className={`lm-assistant-session ${sessionId===session.id?'active':''}`} aria-current={sessionId===session.id?'page':undefined} disabled={creating||deleting} onClick={()=>selectConversation(session.id)}>
                 <MessageOutlined aria-hidden="true"/>
                 <span className="lm-assistant-session-name">
@@ -973,16 +1069,20 @@ export function AssistantPanel({ compact = false, initialContext, initialPrompt,
                 </span>
                 {status&&status!=='idle'&&<span className={`lm-assistant-session-status ${status}`} aria-label={status==='running'?t('响应中','Responding'):status==='failed'?t('失败','Failed'):t('待确认','Needs review')}>{status==='running'?<LoadingOutlined spin/>:status==='failed'?t('失败','Failed'):t('待确认','Review')}</span>}
               </button>
-              <Popconfirm title={t('删除该对话？', 'Delete this conversation?')} description={t('消息和附件会一起删除。', 'Its messages and attachments will be deleted.')} onConfirm={()=>deleteSession(session.id)} okText={t('删除','Delete')} cancelText={t('取消','Cancel')} okButtonProps={{danger:true}}>
+              {!selectingHistory&&<Popconfirm title={t('删除该对话？', 'Delete this conversation?')} description={t('消息和附件会一起删除。', 'Its messages and attachments will be deleted.')} onConfirm={()=>deleteSession(session.id)} okText={t('删除','Delete')} cancelText={t('取消','Cancel')} okButtonProps={{danger:true}}>
                 <Button className="lm-assistant-session-delete" type="text" danger icon={<DeleteOutlined/>} loading={deleting} disabled={deleting||running} aria-label={t("删除对话","Delete conversation")}/>
-              </Popconfirm>
+              </Popconfirm>}
             </div>;
           })}
         </section>;
       })}
-      {!visible.length && <div className="lm-assistant-history-empty">{needle ? t('没有匹配的对话', 'No matching conversations') : t('还没有对话', 'No conversations yet')}</div>}
+      {!visible.length && !(archivedView&&archiveError) && <div className="lm-assistant-history-empty">{archivedView&&archiveLoading?t('正在读取归档','Loading archives'):needle ? t('没有匹配的对话', 'No matching conversations') : archivedView?t('暂无归档对话','No archived conversations'):t('还没有对话', 'No conversations yet')}</div>}
       </div>
-      <footer className="lm-assistant-history-footer"><CategoryManager categories={managedCategories} onRequestDelete={requestDeleteCategory} onRequestRename={requestRenameCategory}/></footer>
+      {!archivedView&&<footer className="lm-assistant-history-footer"><CategoryManager categories={managedCategories} onRequestDelete={requestDeleteCategory} onRequestRename={requestRenameCategory}/></footer>}
+      {archivedView&&(archiveOffset>0||nextArchiveOffset!=null)&&<footer className="lm-assistant-history-footer lm-assistant-history-pagination">
+        <Button type="text" size="small" disabled={archiveLoading||archiving||!archiveOffset} onClick={()=>{resetHistorySelection();setArchiveOffset(value=>Math.max(0,value-200));}}>{t('上一页','Previous')}</Button>
+        <Button type="text" size="small" disabled={archiveLoading||archiving||nextArchiveOffset==null} onClick={()=>{resetHistorySelection();setArchiveOffset(nextArchiveOffset??archiveOffset);}}>{t('下一页','Next')}</Button>
+      </footer>}
     </div>;
   }
 
@@ -1021,6 +1121,7 @@ export function AssistantPanel({ compact = false, initialContext, initialPrompt,
           </Tooltip>
           <h2 title={workspaceTitle}>{workspaceTitle}</h2>
           {selectedSessionData?.category && <span className="lm-workbench-category" title={selectedSessionData.category}>{selectedSessionData.category}</span>}
+          {selectedSessionData?.archived_at && <span className="lm-workbench-category">{t('已归档','Archived')}</span>}
           {selectedSessionData && <Popover key={selectedSessionData.id} title={t('编辑对话', 'Edit conversation')} trigger="click" placement="bottomLeft" content={<SessionHeaderEditor
             title={selectedSessionData.title} category={selectedSessionData.category || ''}
             options={categoryOptionsFor(selectedSessionData.category)} disabled={sessionRunning}
