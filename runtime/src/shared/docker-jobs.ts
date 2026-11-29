@@ -1,5 +1,7 @@
 import { dockerInventory } from './application-observation.js';
 
+// Keep the lookup predicate identical to the partial index definitions.
+export const dockerJobTargetSQL="(CASE WHEN json_valid(target_json) THEN json_extract(target_json,'$.docker_machine_id') END) IS NOT NULL";
 export const DOCKER_ERROR_CODES=['docker_cli_missing','docker_permission_denied','docker_daemon_unavailable','docker_command_timeout','docker_collection_unavailable','operations_node_locked','invalid_docker_receipt','job_expired','unknown_execution_result','privileged_executor_required'];
 export const safeDockerCode=(code:unknown)=>DOCKER_ERROR_CODES.includes(String(code))?String(code):'docker_collection_unavailable';
 export const dockerJobAction=(actions:any[])=>actions.length===1&&actions[0]?.kind==='docker'?actions[0]:undefined;

@@ -1,7 +1,7 @@
 import { id } from '../shared/crypto.js';
 import { fail } from '../shared/http.js';
 import { dockerInventory, type DockerInventory } from '../shared/application-observation.js';
-import { safeDockerCode } from '../shared/docker-jobs.js';
+import { dockerJobTargetSQL, safeDockerCode } from '../shared/docker-jobs.js';
 import type { DB } from '../shared/sqlite.js';
 import type { Dependencies, Handler } from '../shared/types.js';
 import type { AgentJobStore } from '../server/agent-jobs.js';
@@ -13,9 +13,14 @@ export function dockerObservation(db:DB,agentID:string,heartbeat:any){
   let snapshot: DockerInventory|undefined=dockerInventory(heartbeat.docker_inventory);
   let activeID='';
   if(!db.get("SELECT name FROM sqlite_master WHERE type='table' AND name='agent_jobs'"))return {snapshot,activeID};
-  const completed=db.all<any>("SELECT receipt_json FROM agent_jobs WHERE agent_id=? AND json_extract(target_json,'$.docker_machine_id') IS NOT NULL AND state='succeeded' ORDER BY updated_at DESC,rowid DESC LIMIT 1",agentID);
-  for(const row of completed){try{const candidate=dockerInventory(JSON.parse(row.receipt_json).snapshot?.docker?.inventory);if(candidate&&(!snapshot||Date.parse(candidate.observed_at)>Date.parse(snapshot.attempted_at??snapshot.observed_at)))snapshot=candidate;}catch{}}
-  const last=db.get<any>("SELECT id,state,receipt_json,updated_at FROM agent_jobs WHERE agent_id=? AND json_extract(target_json,'$.docker_machine_id') IS NOT NULL ORDER BY created_at DESC,rowid DESC LIMIT 1",agentID);
+  const completed=db.get<{receipt_json:string}>(`SELECT receipt_json FROM agent_jobs WHERE agent_id=? AND ${dockerJobTargetSQL} AND state='succeeded' ORDER BY updated_at DESC,rowid DESC LIMIT 1`,agentID);
+  if(completed){
+    try{
+      const candidate=dockerInventory(JSON.parse(completed.receipt_json).snapshot?.docker?.inventory);
+      if(candidate&&(!snapshot||Date.parse(candidate.observed_at)>Date.parse(snapshot.attempted_at??snapshot.observed_at)))snapshot=candidate;
+    }catch{}
+  }
+  const last=db.get<any>(`SELECT id,state,receipt_json,updated_at FROM agent_jobs WHERE agent_id=? AND ${dockerJobTargetSQL} ORDER BY created_at DESC,rowid DESC LIMIT 1`,agentID);
   if(last&&!terminal(last.state))activeID=last.id;
   if(last&&['failed','unknown'].includes(last.state)&&(!snapshot||Date.parse(last.updated_at)>Date.parse(snapshot.attempted_at??snapshot.observed_at))){
     const receipt=JSON.parse(last.receipt_json||'{}');
