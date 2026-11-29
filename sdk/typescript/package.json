@@ -1,6 +1,6 @@
 {
   "name": "@lightmoni/sdk",
-  "version": "0.1.53",
+  "version": "0.1.54",
   "type": "module",
   "description": "Bounded OTLP/HTTP telemetry for LightMoni",
   "license": "Apache-2.0",

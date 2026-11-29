@@ -1,6 +1,6 @@
 #!/bin/sh
 set -eu
-version=${1:-0.1.53}
+version=${1:-0.1.54}
 output=${2:-runtime/downloads}
 mkdir -p "$output"
 release_dir=$(cd "$output" && pwd)

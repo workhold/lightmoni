@@ -2543,6 +2543,49 @@ test('registry browsing reuses signed results, coalesces refreshes and recovers 
  assert.equal(recovered.snapshot.stale,false);
  assert.deepEqual(recovered.snapshot.result.repositories,['team/api','team/worker']);
 });
+test('registry background reconciliation restores signed reads and keeps their original completion time',async t=>{
+ const f=await registryContentFixture(t),{tick}=createPrivateRegistryController(f.store,{} as any);
+ f.db.exec(registryBrowseJobFixture);
+ const path='/private-registry/images/browse',input={cluster_id:f.c.id};
+ const {run}= (await f.req(path,'POST',input)).body;
+ const {job}=f.finish('a',{repositories:['team/api']});
+ const completedAt=f.store.action(run.id).updated_at;
+ f.db.run("UPDATE ops_platform_runs SET state='verifying',result_json='{}' WHERE id=?",run.id);
+ f.db.run("UPDATE agent_jobs SET execution_principal='privileged_executor' WHERE id=?",job.id);
+ f.db.run("INSERT INTO privileged_jobs(id,agent_id,state,capability) VALUES(?,'b','succeeded','operations.managed.v1')",job.id);
+
+ f.advance(4*60000);
+ f.heartbeat('a');
+ await tick();
+ assert.equal(f.store.action(run.id).state,'verifying');
+ assert.equal((await f.req(path,'POST',input)).body.snapshot,null);
+
+ f.db.run("UPDATE privileged_jobs SET agent_id='a' WHERE id=?",job.id);
+ await tick();
+ assert.equal(f.store.action(run.id).state,'succeeded');
+ const {snapshot,run:active}= (await f.req(path,'POST',input)).body;
+ assert.equal(active,null);
+ assert.equal(snapshot.observed_at,completedAt);
+ assert.equal(snapshot.stale,false);
+ assert.deepEqual(snapshot.result.repositories,['team/api']);
+
+ f.advance(60000);
+ await tick();
+ const refresh=(await f.req(path,'POST',input)).body;
+ assert.equal(refresh.snapshot.stale,true);
+ assert.ok(refresh.run);
+ assert.notEqual(refresh.run.id,run.id);
+ f.finish('a',{repositories:['team/api']});
+
+ const {status,body:cleanup}=await f.req('/private-registry/images/cleanup','POST',{...input,revision:f.registry.revision,confirmed:true});
+ assert.equal(status,202);
+ const cleanupJob=f.finish('a',{deleted:0}).job;
+ f.db.run("UPDATE ops_platform_runs SET state='verifying',result_json='{}' WHERE id=?",cleanup.id);
+ f.db.run("UPDATE agent_jobs SET execution_principal='privileged_executor' WHERE id=?",cleanupJob.id);
+ f.db.run("INSERT INTO privileged_jobs(id,agent_id,state,capability) VALUES(?,'a','succeeded','operations.managed.v1')",cleanupJob.id);
+ await tick();
+ assert.equal(f.store.action(cleanup.id).state,'verifying');
+});
 test('registry snapshot is scoped to page, current app references and the last cleanup',async t=>{
  const f=await registryContentFixture(t),input={cluster_id:f.c.id,repository:'team/api'};
  f.db.exec(registryBrowseJobFixture);

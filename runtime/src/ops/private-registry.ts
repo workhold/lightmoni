@@ -357,6 +357,7 @@ export function createPrivateRegistryController(
     const key = systemApplicationID(store, "registry");
     if (!key) return;
     const app=store.get(key, "application");
+    store.reconcileRegistryReads(app.id);
     for (const d of app.spec.deployments) {
       const c = store.get(d.cluster_id, "cluster");
       if (
