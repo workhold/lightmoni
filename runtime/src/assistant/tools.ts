@@ -16,6 +16,12 @@ const string = { type: "string" },
     additionalProperties: false,
   });
 const rangeSchema = obj({ from: string, to: string }, ["from", "to"]);
+const hostRecordID = { type: "string", pattern: "^[A-Za-z0-9_-]{1,64}$" };
+function registeredID(value: unknown) {
+  if (typeof value !== "string" || !/^[A-Za-z0-9_-]{1,64}$/.test(value))
+    throw Error("registered machine or plan ID required");
+  return value;
+}
 export const ASSISTANT_CATALOG_BYTES = 12 << 10;
 const jsonBytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value) ?? "");
 
@@ -427,6 +433,32 @@ export function monitoringTools(
           if (!user || user.role !== "admin") throw Error("administrator required");
           object(input, ["machine_id"]);
           return machines.assistantGet(text(input.machine_id));
+        },
+      },
+      {
+        name: "diagnose_managed_machine_ssh",
+        description:
+          "Observe a registered Linux host now over SSH, even when its Agent is offline or a runtime maintenance record is pending. The center uses the machine's default reusable credential and a fixed read-only probe. Returns root filesystem usage, available memory, one-minute load and Agent, Agent helper and Docker systemd states. First resolve the exact registered machine_id. Missing or unknown values are unavailable evidence.",
+        effect: "read",
+        schema: obj({ machine_id: hostRecordID }, ["machine_id"]),
+        execute: async (input, signal, user) => {
+          if (!user?.id || user.role !== "admin") throw Error("administrator required");
+          object(input, ["machine_id"], ["machine_id"]);
+          return machines.diagnoseSSH(registeredID(input.machine_id), user.id, signal);
+        },
+      },
+      {
+        name: "get_agent_runtime_maintenance",
+        description:
+          "Read the Agent runtime permission maintenance fence for an exact registered machine_id and its bound Agent. For an existing record, use its own machine_id and plan_id. If an upgrade or rollout is blocked by agent_runtime_maintenance_pending, read the affected targets to locate the original fence. The administrator can review, confirm or cancel an unexecuted plan, or verify an unknown result via SSH using the inline card. This tool only reads the center ledger.",
+        effect: "read",
+        schema: obj({ machine_id: hostRecordID, plan_id: hostRecordID }, ["machine_id"]),
+        execute: async (input, signal, user) => {
+          if (!user?.id || user.role !== "admin") throw Error("administrator required");
+          object(input, ["machine_id", "plan_id"], ["machine_id"]);
+          signal.throwIfAborted();
+          return machines.assistantRuntimeMaintenance(registeredID(input.machine_id), user.id,
+            Object.hasOwn(input, "plan_id") ? registeredID(input.plan_id) : undefined);
         },
       },
       {

@@ -21,7 +21,8 @@ import { maintenanceBlockers, resolveLegacyExecutorBootstrap } from "./machine-m
 import type { PrivilegedExecutorStore } from "./privileged-executors.js";
 import type { ExecutionGrantRegistry } from "../capabilities/execution-grants.js";
 import { createAgentRuntimeSchema, preferredAgentRuntimeMode, recordAgentRuntime, registerMachineAgentRuntime, validAgentRuntimeMode, validAgentRuntimeObservation } from './machine-agent-runtime.js';
-import { assertNoPendingAgentRuntime } from './machine-agent-runtime-guard.js';
+import { agentRuntimeMaintenanceReference, assertNoPendingAgentRuntime } from './machine-agent-runtime-guard.js';
+import { SSH_DIAGNOSTIC_TIMEOUT_MS, sshDiagnosticCommand, parseSSHDiagnostic } from "./machine-ssh-diagnostics.js";
 import { PRIVILEGED_CAPABILITIES } from '../shared/privileged-executor.js';
 import { createInstallationRecoverySchema, registerInstallationRecovery } from "./machine-installation-recovery.js";
 import { assertNoPendingMachineInstallation, pendingMachineInstallation, unresolvedInstallationSQL } from "./machine-installations-guard.js";
@@ -201,6 +202,10 @@ export interface ManagedMachineStore {
   assistantList(): AssistantMachineSummary[];
   assistantGet(machineID: string): AssistantMachineSummary & { ssh_credentials: { id: string; method: string; expires_at: string }[] };
   checkSSH(machineID: string, input: { credential_id?: string }, actorID: string, signal: AbortSignal): Promise<SSHCheckResult>;
+  diagnoseSSH(machineID: string, actorID: string, signal: AbortSignal): Promise<{
+    machine_id: string; transport: "ssh"; observed_at: string;
+  } & ReturnType<typeof parseSSHDiagnostic>>;
+  assistantRuntimeMaintenance(machineID: string, actorID: string, planID?: string): ReturnType<typeof agentRuntimeMaintenanceReference>;
   installationPreflight(machineID:string,input:{selection:'auto'|'manual';credential_id?:string},actorID:string,signal?:AbortSignal):Promise<SSHCheckResult>;
   assistantPlan(machineID: string, input: InstallPlanInput, actorID: string): Record<string, any>;
   assistantDeployment(deploymentID: string): Record<string, any>;
@@ -307,7 +312,7 @@ export function registerManagedMachines(deps: Dependencies, options: ManagedMach
   createAgentRuntimeSchema(deps);
   const busy: BusyLane = new Map();
   let executorStore: PrivilegedExecutorStore | undefined;
-  const terminals = new Map<string, { credentialID: string; invalidate: () => void }>();
+  const sshLeases = new Map<string, { credentialID: string; invalidate: () => void }>();
   const library = connectionCredentials(deps, (bindingID, reason, actorID) => clearCredential(bindingID, reason, actorID));
   const clearCredential = (credentialID: string, reason: CredentialClearReason, actorID = "system", withinTransaction = false) => {
     let invalidatedMachine = "";
@@ -329,12 +334,12 @@ export function registerManagedMachines(deps: Dependencies, options: ManagedMach
         at, "连接凭据已失效，请添加凭据后重新检查并生成部署计划", credentialID);
       db.run("UPDATE machine_uninstallations SET status='cancelled',finished_at=?,error=? WHERE credential_id=? AND status='awaiting_approval'", at, "连接凭据已失效，请重新检查卸载计划", credentialID);
       db.run("UPDATE machine_agent_updates SET status='cancelled',finished_at=?,error=? WHERE credential_id=? AND status='awaiting_approval'", at, "连接凭据已失效，请重新生成 Agent 维护计划", credentialID);
-      if (terminals.get(credential.machine_id)?.credentialID === credentialID) invalidatedMachine = credential.machine_id;
+      if (sshLeases.get(credential.machine_id)?.credentialID === credentialID) invalidatedMachine = credential.machine_id;
     };
     if (withinTransaction) mutate(); else db.transaction(mutate);
     // Closing a password terminal calls lease.release(), which can safely run
     // the same idempotent cleanup without nesting it inside this transaction.
-    if (invalidatedMachine) terminals.get(invalidatedMachine)?.invalidate();
+    if (invalidatedMachine) sshLeases.get(invalidatedMachine)?.invalidate();
   };
   const cleanupInvalidCredentials = () => {
     library.cleanup();
@@ -359,6 +364,7 @@ export function registerManagedMachines(deps: Dependencies, options: ManagedMach
     const lane = busy.get(machineID);
     if (!lane) return { machine_id: machineID, released: false };
     busy.delete(machineID);
+    if (lane.holder === "ssh-diagnostics") sshLeases.get(machineID)?.invalidate();
     deps.logger.warn({ event: "machine_busy_release", machine_id: machineID, holder: lane.holder, since: iso(new Date(lane.since)), actor_id: actor, reason });
     return { machine_id: machineID, released: true, holder: lane.holder, since: iso(new Date(lane.since)) };
   };
@@ -671,18 +677,32 @@ export function registerManagedMachines(deps: Dependencies, options: ManagedMach
       return envelope.secret;
     } catch { fail(500, "凭据解密或绑定校验失败，请重新登记私钥"); }
   };
-  const acquireTerminal: MachineTerminalAccess["acquireTerminal"] = (machineID, credentialID, invalidate) => {
-    idle(machineID);
-    assertNoPendingAgentUpdate(db, "", machineID);
+  const acquireSSHLease = (
+    machineID: string,
+    credentialID: string | undefined,
+    invalidate: () => void,
+    diagnosticAuthority?: () => boolean,
+  ): TerminalLease => {
+    if (diagnosticAuthority) {
+      // A durable maintenance fence can outlive the active SSH connection.
+      cleanupInvalidCredentials();
+      if (busy.has(machineID)) fail(409, "machine_busy");
+    } else {
+      idle(machineID);
+      assertNoPendingAgentUpdate(db, "", machineID);
+    }
     const { machine, credential } = sshCredential(machineID, credentialID, true);
+    if (diagnosticAuthority && credential.retention === "one_time") fail(409, "reusable_ssh_credential_required");
     const bindingRevision=sshCredentialRevision(credential);
+    const authorized = () => !released && (!diagnosticAuthority ||
+      busy.get(machineID) === lane && diagnosticAuthority());
     const lease: TerminalLease = {
       machine, credentialID: credential.id, credentialMethod: credential.method,
       privateKey: credential.method === "ssh_key" ? decryptKey(machineID, credential) : "",
       password: credential.method === "password" ? decryptSecret(machineID, credential) : "",
       valid() {
-        if (released) return false;
         try {
+          if (!authorized()) return false;
           // A file session checks this before and after every SFTP operation.
           // The full machine projection loads accounts, network and history;
           // only the SSH target and credential binding are relevant here.
@@ -694,28 +714,31 @@ export function registerManagedMachines(deps: Dependencies, options: ManagedMach
       verifyHostKey(key) {
         if (!lease.valid()) return false;
         const accepted = recordMachineHostKey(db, machine, key, iso(now()), () => {
-          if (released) return false;
+          if (!authorized()) return false;
           try { ensureCredential(machineID, credential.id, false); return true; } catch { return false; }
         });
         if (accepted) revision = targetRevision(machine);
         return accepted;
       },
-      markUsed() { db.run("UPDATE machine_credentials SET last_used_at=? WHERE id=?", iso(now()), credential.id); library.used(credential.id); },
+      markUsed() { markCredentialUsed(credential.id); },
       release() {
         if (released) return;
         released = true;
         lease.privateKey = ""; lease.password = "";
         if (credential.method === "password" && credential.retention === "one_time") clearCredential(credential.id, "consumed");
-        terminals.delete(machineID);
-        busy.delete(machineID);
+        if (sshLeases.get(machineID) === connection) sshLeases.delete(machineID);
+        if (busy.get(machineID) === lane) busy.delete(machineID);
       },
     };
     let revision = targetRevision(machine);
     let released = false;
-    holdBusy(busy, machineID, "terminal", now().getTime());
-    terminals.set(machineID, { credentialID: credential.id, invalidate });
+    const lane = holdBusy(busy, machineID, diagnosticAuthority ? "ssh-diagnostics" : "terminal", now().getTime());
+    const connection = { credentialID: credential.id, invalidate };
+    sshLeases.set(machineID, connection);
     return lease;
   };
+  const acquireTerminal: MachineTerminalAccess["acquireTerminal"] = (machineID, credentialID, invalidate) =>
+    acquireSSHLease(machineID, credentialID, invalidate);
   const decryptSecret = (machineID: string, credential: any) => {
     try {
       const envelope = parseJSON<{connection_credential_id?: string; secret?: string}>(deps.decrypt(credential.secret_encrypted), {});
@@ -729,6 +752,44 @@ export function registerManagedMachines(deps: Dependencies, options: ManagedMach
   const markCredentialUsed = (credentialID: string) => {
     db.run("UPDATE machine_credentials SET last_used_at=? WHERE id=?", iso(now()), credentialID);
     library.used(credentialID);
+  };
+  const activeAdmin = (actorID: string) =>
+    !!db.get("SELECT id FROM users WHERE id=? AND role='admin' AND active=1", actorID);
+  const requireActiveAdmin = (actorID: string) => {
+    if (!activeAdmin(actorID)) fail(403, "active_human_admin_required");
+  };
+  const diagnoseSSH: ManagedMachineStore["diagnoseSSH"] = async (machineID, actorID, signal) => {
+    requireActiveAdmin(actorID);
+    signal.throwIfAborted();
+    const invalidation = new AbortController();
+    const lease = acquireSSHLease(machineID, undefined, () => invalidation.abort(), () => activeAdmin(actorID));
+    try {
+      const output = await (options.sshRunner ?? defaultSSHRunner)({
+        machine: lease.machine,
+        credentialID: lease.credentialID,
+        privateKey: lease.privateKey,
+        ...(lease.password ? { password: lease.password } : {}),
+        verifyHostKey: lease.verifyHostKey,
+        command: sshDiagnosticCommand,
+        port: lease.machine.port,
+        signal: AbortSignal.any([signal, invalidation.signal]),
+        timeoutMs: SSH_DIAGNOSTIC_TIMEOUT_MS,
+      });
+      signal.throwIfAborted();
+      if (!lease.valid() || invalidation.signal.aborted) fail(409, "ssh_diagnostic_authority_changed");
+      lease.markUsed();
+      return { machine_id: machineID, transport: "ssh", observed_at: iso(now()), ...parseSSHDiagnostic(output.stdout) };
+    } catch (error) {
+      signal.throwIfAborted();
+      if (!lease.valid() || invalidation.signal.aborted) fail(409, "ssh_diagnostic_authority_changed");
+      fail(502, error instanceof SSHError ? error.code : "ssh_failed");
+    } finally {
+      lease.release();
+    }
+  };
+  const assistantRuntimeMaintenance: ManagedMachineStore["assistantRuntimeMaintenance"] = (machineID, actorID, planID) => {
+    requireActiveAdmin(actorID);
+    return agentRuntimeMaintenanceReference(db, machineID, planID);
   };
   const runSSH: SSHRunner = async input => {
     if(!input.credentialID)fail(400,'explicit_ssh_credential_required');
@@ -1219,7 +1280,7 @@ export function registerManagedMachines(deps: Dependencies, options: ManagedMach
     return { id: value.id, machine_id: value.machine_id, status: value.status, version: value.version, arch: value.arch, plan: parseJSON(value.plan_json, {}), receipt, error: value.error, created_at: value.created_at, started_at: value.started_at, finished_at: value.finished_at,
       enrollment_id:value.enrollment_id,execution_stage:value.execution_stage,resolved_at:value.resolved_at,resolved_by:value.resolved_by,resolution_reason:value.resolution_reason };
   };
-  return { list, get, assistantList, assistantGet, checkSSH,installationPreflight, assistantPlan, assistantDeployment, acquireTerminal, agentUpdates,
+  return { list, get, assistantList, assistantGet, checkSSH, diagnoseSSH, assistantRuntimeMaintenance, installationPreflight, assistantPlan, assistantDeployment, acquireTerminal, agentUpdates,
     registerExecutorBootstrap(store) {
       executorStore=store;
       const access={get,idle,revision:targetRevision,credential:sshCredential,authentication,markCredentialUsed,busy,runner:runSSH,safe,check:checkSSH};
@@ -1236,7 +1297,7 @@ export function registerManagedMachines(deps: Dependencies, options: ManagedMach
     },
     async close() {
       clearInterval(cleanupTimer);
-      for (const terminal of [...terminals.values()]) terminal.invalidate();
+      for (const terminal of [...sshLeases.values()]) terminal.invalidate();
       await dockerInstallations.close();
       await agentUpdates.close?.();
     },

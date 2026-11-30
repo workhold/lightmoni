@@ -603,6 +603,11 @@ export function registerAssistant(
           return options.machines.assistantDeployment(proposalID).status === "awaiting_approval";
         if (event.data.tool === "propose_agent_update" && options.machines?.agentUpdates && typeof value.id === "string" && typeof value.machine_id === "string")
           return options.machines.agentUpdates.assistantGet(value.machine_id, value.id).status === "awaiting_approval";
+        if (event.data.tool === "get_agent_runtime_maintenance" && options.machines && ctx.user.role === "admin" &&
+            typeof value.maintenance?.id === "string" && typeof value.maintenance?.machine_id === "string") {
+          const { maintenance } = options.machines.assistantRuntimeMaintenance(value.maintenance.machine_id, ctx.user.id, value.maintenance.id);
+          return maintenance?.status === "awaiting_approval" || maintenance?.status === "unknown";
+        }
         if (event.data.tool === "propose_agent_rollout" && options.machines?.agentUpdates?.assistantGetRollout && typeof proposalID === 'string')
           return options.machines.agentUpdates.assistantGetRollout(proposalID).status === 'awaiting_approval';
         if (event.data.tool === "propose_service_deployment" && options.deployments && typeof proposalID === "string")

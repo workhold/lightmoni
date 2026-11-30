@@ -1,0 +1,27 @@
+# 助手 SSH 主机诊断任务
+
+## 准备
+
+- [X] T001 完成规格验证、设计及行为契约，见 `specs/242-assistant-ssh-diagnostics/checklists/requirements.md` 和 `specs/242-assistant-ssh-diagnostics/contracts/assistant-host-operations.md`。
+
+## 主机通道
+
+- [X] T002 复用既有 SSH 租约和凭据保管，加入诊断的主机通道持有与取消联动，见 `runtime/src/server/managed-machines.ts` 和 `runtime/src/server/machine-busy-lane.ts`。
+
+## US1 · SSH 诊断
+
+- [X] T003 [US1] 增加固定命令、结构化解析及超时约束，见 `runtime/src/server/machine-ssh-diagnostics.ts` 和 `runtime/src/server/managed-machines.ts`。
+- [X] T004 [US1] 注册管理专用 SSH 诊断工具、模型指引与双语工具标签，见 `runtime/src/assistant/tools.ts`、`runtime/src/assistant/types.ts` 和 `web/src/features/assistant/AssistantPage.tsx`。
+- [X] T005 [US1] 验证真实回环 SSH、身份校验、异常输出、取消和弱授权，见 `runtime/test/assistant-host-ssh.test.ts`。
+
+## US2 · 维护处理
+
+- [X] T006 [US2] 读取原维护围栏并按真实记录刷新会话标记，见 `runtime/src/server/machine-agent-runtime-guard.ts`、`runtime/src/server/managed-machines.ts` 和 `runtime/src/assistant/index.ts`。
+- [X] T007 [US2] 让助手找到阻塞升级的原维护记录，在对话审阅、取消或核对，见 `runtime/src/assistant/tools.ts`、`runtime/src/assistant/agent-updates.ts`、`runtime/src/assistant/types.ts` 和 `web/src/features/assistant/NativeApproval.tsx`。
+- [X] T008 [US2] 验证维护围栏、原生接口与对话卡片，见 `runtime/test/assistant-host-ssh.test.ts`、`runtime/test/machine-agent-runtime.test.ts` 和 `web/src/features/assistant/verify-conversation-ui.mjs`。
+
+## 交付
+
+- [X] T009 更新架构基线，运行类型、版本及回归检查并写入 `specs/242-assistant-ssh-diagnostics/validation.md` 和 `docs/system-design.md`。
+
+US1 使用本地 SSH 回环验证，US2 使用账本原记录和浏览器夹具验证。两项交付均通过之后完成验收。只读命令脚本和账本投影可分别验证。卡片验收依赖工具引用和原生接口兼容。

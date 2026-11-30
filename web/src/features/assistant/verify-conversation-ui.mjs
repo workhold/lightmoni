@@ -3,7 +3,7 @@ import {createServer} from 'node:http';
 import {readFile,mkdir,writeFile} from 'node:fs/promises';
 import {resolve,extname} from 'node:path';
 
-const publicDirectory=resolve(import.meta.dirname,'../../../../runtime/public');
+const publicDirectory=process.env.LIGHTMONI_ASSISTANT_PUBLIC_DIR || resolve(import.meta.dirname,'../../../../runtime/public');
 const output=process.env.LIGHTMONI_ASSISTANT_EVIDENCE || resolve(import.meta.dirname,'../../../../specs/188-ai-assistant-conversation/evidence');
 await mkdir(output,{recursive:true});
 const user={id:'fixture-user',name:'Fixture',role:'admin'};
@@ -15,6 +15,17 @@ const sessions=new Map([
  ['partial',{id:'partial',user_id:user.id,title:'Running category',category:'Partial',created_at:now,updated_at:now,status:'running',messages:[],events:[]}],
 ]);
 const turns=[];const cancels=[];const active=new Map();active.set('partial',{});const errors=[];
+const runtimeActions=[];
+const runtimePlans=new Map([
+ ['review-runtime',{status:'awaiting_approval',expires_at:new Date(Date.now()+600_000).toISOString(),revision:'a'.repeat(64)}],
+ ['expired-runtime',{status:'awaiting_approval',expires_at:now,revision:'b'.repeat(64)}],
+ ['unknown-runtime',{status:'unknown',expires_at:now,revision:'c'.repeat(64)}],
+].map(([id,record])=>[id,{...record,id,plan:{
+ machine:{id:`host-${id}`,name:`Host ${id}`,agent_id:`agent-${id}`},
+ from_mode:'user',runtime_mode:'root',previous_generation:3,permission_generation:4,
+ credential_id:'original-binding',ssh_account:{id:'account',username:'fixture',revision:1},
+ steps:['Change Agent permission mode'],
+}}]));
 let nextSession=0,nextTurn=0;
 function json(res,value,status=200){res.writeHead(status,{'content-type':'application/json'});res.end(JSON.stringify(value));}
 function writeEvent(session,turn,res,type,data={}){
@@ -28,6 +39,23 @@ const server=createServer(async(req,res)=>{
   if(req.method==='GET'&&path==='/api/v1/auth/providers')return json(res,[]);
   if(req.method==='GET'&&path==='/api/v1/auth/me')return json(res,user);
   if(req.method==='GET'&&path==='/api/v1/catalog/tables')return json(res,[]);
+  const runtimeMatch=path.match(/^\/api\/v1\/machines\/([^/]+)\/agent-runtime\/plans\/([^/]+)(?:\/(apply|cancel|reconcile))?$/);
+  if(runtimeMatch){
+   const [,host,id,action]=runtimeMatch, record=runtimePlans.get(id);
+   if(!record||record.plan.machine.id!==host)return json(res,{error:'runtime entry mismatch'},404);
+   if(req.method==='GET'&&!action)return json(res,record);
+   if(req.method==='POST'&&action){
+    let raw='';for await(const chunk of req)raw+=chunk;
+    runtimeActions.push({id,action,body:JSON.parse(raw)});
+    record.status=action==='cancel'?'cancelled':'succeeded';
+    return json(res,record);
+   }
+  }
+  if(req.method==='GET'&&path==='/api/v1/machines/host-unknown-runtime/accounts')
+   return json(res,[{machine_id:'host-unknown-runtime',credentials:[
+    {id:'original-binding',method:'password',retention:'temporary',expires_at:now,username:'fixture'},
+    {id:'replacement-binding',method:'password',retention:'permanent',expires_at:'',username:'fixture',name:'Replacement account'},
+   ]}]);
   if(req.method==='GET'&&path==='/api/v1/assistant/config')return json(res,config);
   if(req.method==='GET'&&path==='/api/v1/assistant/sessions')return json(res,{items:[...sessions.values()].map(s=>({...s,status:active.has(s.id)?'running':s.status,messages:null,events:null}))});
   if(req.method==='POST'&&path==='/api/v1/assistant/sessions'){
@@ -71,6 +99,16 @@ const server=createServer(async(req,res)=>{
     if(input.text==='ssh test'){
       writeEvent(session,turn,res,'tool.call',{call_id:'ssh-call',tool:'check_managed_machine_ssh',input:{machine_id:'fixture-host'}});
       writeEvent(session,turn,res,'tool.result',{call_id:'ssh-call',tool:'check_managed_machine_ssh',status:'success',value:{connected:true,ready:true}});
+    }
+    if(input.text==='runtime maintenance'){
+      for(const [id,record] of runtimePlans){
+        const tool='get_agent_runtime_maintenance', machine_id=record.plan.machine.id;
+        writeEvent(session,turn,res,'tool.call',{call_id:id,tool,input:{machine_id}});
+        writeEvent(session,turn,res,'tool.result',{call_id:id,tool,status:'success',value:{
+          requested_machine_id:'target-host',
+          maintenance:{id,machine_id,agent_id:record.plan.machine.agent_id,status:record.status},
+        }});
+      }
     }
     writeEvent(session,turn,res,'assistant.message',{step:1,text:'## Final answer\n\nDone. `verified`'});
     writeEvent(session,turn,res,'turn.completed');res.end();session.status='idle';return;
@@ -270,7 +308,57 @@ try{
  }).toBe(true);
  await screenshot('mobile-scope-dark.png');
  await page.keyboard.press('Escape');
+ await page.setViewportSize({width:1440,height:900});
+ await box.fill('runtime maintenance');
+ await assistant.getByRole('button',{name:'发送',exact:true}).click();
+ const runtimeCard=id=>assistant.getByRole('region',{name:'Agent 运行权限维护'}).filter({hasText:`Host ${id}`});
+ const approval=runtimeCard('review-runtime'), expired=runtimeCard('expired-runtime'), unknown=runtimeCard('unknown-runtime');
+ await expect(approval.getByRole('button',{name:'审阅并确认'})).toBeEnabled();
+ await expect(expired.getByText('计划已过期')).toBeVisible();
+ await expect(expired.getByRole('button',{name:'审阅并确认'})).toHaveCount(0);
+ await expect(unknown.getByRole('button',{name:'通过 SSH 只读核对'})).toBeDisabled();
+ expect(runtimeActions).toHaveLength(0);
+
+ await approval.getByRole('button',{name:'审阅并确认'}).click();
+ const approvalDialog=page.getByRole('dialog',{name:'Agent 运行权限维护'});
+ await expect(approvalDialog).toContainText('仅监控 → 完整管理');
+ await expect(approvalDialog.getByRole('button',{name:'确认执行'})).toBeDisabled();
+ await approvalDialog.getByRole('checkbox').check();
+ runtimePlans.get('review-runtime').revision='d'.repeat(64);
+ await approvalDialog.getByRole('button',{name:'确认执行'}).click();
+ await expect(approval.getByText('原计划已变化，请重新审阅')).toBeVisible();
+ expect(runtimeActions).toHaveLength(0);
+ await approval.getByRole('button',{name:'审阅并确认'}).click();
+ await approvalDialog.getByRole('checkbox').check();
+ await approvalDialog.getByRole('button',{name:'确认执行'}).click();
+ await expect(approval.getByText('已核验成功')).toBeVisible();
+ expect(runtimeActions[0]).toEqual({id:'review-runtime',action:'apply',body:{
+  confirm:true,expected_revision:'d'.repeat(64),request_id:expect.stringMatching(/^[a-f0-9-]{36}$/),
+ }});
+
+ await expired.getByRole('button',{name:'取消尚未执行的计划'}).click();
+ expect(runtimeActions).toHaveLength(1);
+ await page.getByRole('dialog',{name:'取消尚未执行的计划'}).getByRole('button',{name:'确认取消计划'}).click();
+ await expect(expired.getByText('已取消')).toBeVisible();
+ expect(runtimeActions[1]).toEqual({id:'expired-runtime',action:'cancel',body:{confirm:true}});
+
+ await unknown.getByRole('combobox',{name:'核对用 SSH 凭据'}).click();
+ await page.getByText('fixture · Replacement account',{exact:true}).click();
+ await unknown.getByRole('button',{name:'通过 SSH 只读核对'}).click();
+ await expect(unknown.getByText('已核验成功')).toBeVisible();
+ expect(runtimeActions[2]).toEqual({id:'unknown-runtime',action:'reconcile',body:{credential_id:'replacement-binding'}});
+ await page.reload();
+ await expect(expired.getByText('已取消')).toBeVisible();
+ await expect(unknown.getByText('已核验成功')).toBeVisible();
+ await expect(unknown.getByRole('button',{name:'通过 SSH 只读核对'})).toHaveCount(0);
+ expect(runtimeActions).toHaveLength(3);
+ await screenshot('runtime-maintenance.png');
+ user.role='member';
+ await page.reload();
+ await expect(assistant.locator('.lm-assistant-answer').last()).toContainText('Final answer');
+ await expect(assistant.getByRole('region',{name:'Agent 运行权限维护'})).toHaveCount(0);
+ expect(runtimeActions).toHaveLength(3);
  if(errors.length)throw Error(JSON.stringify(errors));
- const result={passed:true,turn_order:turns.map(item=>item.text),cancel_count:cancels.length,composer_width:composer.width,mobile_composer_width:mobileBox.width,mobile_theme:await page.evaluate(()=>document.documentElement.dataset.theme),attachment_kinds:attached.map(item=>item.kind),page_errors:errors};
+ const result={passed:true,turn_order:turns.map(item=>item.text),cancel_count:cancels.length,composer_width:composer.width,mobile_composer_width:mobileBox.width,mobile_theme:await page.evaluate(()=>document.documentElement.dataset.theme),attachment_kinds:attached.map(item=>item.kind),runtime_actions:runtimeActions.map(item=>item.action),page_errors:errors};
  await writeFile(resolve(output,'browser.json'),JSON.stringify(result,null,2)+'\n');console.log(JSON.stringify(result));
 }finally{await context.close();await browser.close();server.closeAllConnections();await new Promise(resolve=>server.close(resolve));}

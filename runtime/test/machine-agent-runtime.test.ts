@@ -628,6 +628,21 @@ test("bearer clients and non-admins cannot change Agent accounts", async (t) => 
     403,
   );
 });
+test("an expired unexecuted runtime plan can be cancelled with human confirmation", async t => {
+  const f = await fixture(t), plan = await f.plan();
+  f.db.run("UPDATE machine_agent_runtime_plans SET expires_at='2000-01-01T00:00:00.000Z' WHERE id=?", plan.id);
+  assert.equal(hasPendingAgentUpdate(f.db, "agent-host", "host"), true);
+  const calls = f.calls.length;
+  assert.equal((await f.apply(plan)).status, 409);
+  const path = "/plans/" + plan.id + "/cancel";
+  assert.equal((await f.request(path, "POST", {})).status, 400);
+  assert.equal((await f.request(path, "POST", { confirm: true }, { authorization: "Bearer fixture" })).status, 403);
+  const cancelled = await f.request(path, "POST", { confirm: true });
+  assert.equal(cancelled.data.status, "cancelled");
+  assert.equal(cancelled.data.revision, plan.revision);
+  assert.equal(f.calls.length, calls);
+  assert.equal(hasPendingAgentUpdate(f.db, "agent-host", "host"), false);
+});
 test("remote account probe rejects a root identity without its embedded execution channel", () => {
   assert.throws(() =>
     parseRuntimeProbe(
