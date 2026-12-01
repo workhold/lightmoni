@@ -11,6 +11,7 @@ const labels: Record<string, string> = {
   terminal: "终端",
   "ssh-check": "SSH 检查",
   "ssh-diagnostics": "SSH 诊断",
+  "ssh-command": "SSH 命令",
   installation: "安装检查",
   deployment: "部署",
   "agent-update": "Agent 维护",

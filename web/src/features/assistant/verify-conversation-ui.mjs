@@ -16,6 +16,7 @@ const sessions=new Map([
 ]);
 const turns=[];const cancels=[];const active=new Map();active.set('partial',{});const errors=[];
 const runtimeActions=[];
+const sshCommands=new Map(), sshActions=[];
 const runtimePlans=new Map([
  ['review-runtime',{status:'awaiting_approval',expires_at:new Date(Date.now()+600_000).toISOString(),revision:'a'.repeat(64)}],
  ['expired-runtime',{status:'awaiting_approval',expires_at:now,revision:'b'.repeat(64)}],
@@ -39,6 +40,19 @@ const server=createServer(async(req,res)=>{
   if(req.method==='GET'&&path==='/api/v1/auth/providers')return json(res,[]);
   if(req.method==='GET'&&path==='/api/v1/auth/me')return json(res,user);
   if(req.method==='GET'&&path==='/api/v1/catalog/tables')return json(res,[]);
+  const sshMatch=path.match(/^\/api\/v1\/assistant\/sessions\/([^/]+)\/ssh-commands\/([^/]+)(?:\/(apply|output))?$/);
+  if(sshMatch){
+   const [,session,id,action]=sshMatch, record=sshCommands.get(session);
+   if(!record||record.id!==id)return json(res,{error:'SSH command not found'},404);
+   if(req.method==='GET'&&!action)return json(res,record);
+   if(req.method==='GET'&&action==='output')return json(res,{id,stdout:'verified fixture output',stderr:'',truncated:false});
+   if(req.method==='POST'&&action==='apply'){
+    let raw='';for await(const chunk of req)raw+=chunk;
+    sshActions.push(JSON.parse(raw));
+    Object.assign(record,{status:'succeeded',exit_code:0,output_available:true});
+    return json(res,record,202);
+   }
+  }
   const runtimeMatch=path.match(/^\/api\/v1\/machines\/([^/]+)\/agent-runtime\/plans\/([^/]+)(?:\/(apply|cancel|reconcile))?$/);
   if(runtimeMatch){
    const [,host,id,action]=runtimeMatch, record=runtimePlans.get(id);
@@ -109,6 +123,15 @@ const server=createServer(async(req,res)=>{
           maintenance:{id,machine_id,agent_id:record.plan.machine.agent_id,status:record.status},
         }});
       }
+    }
+    if(input.text==='ssh command'){
+      const tool='propose_ssh_command', call_id='ssh-command-call', id='fixture-command';
+      const record={id,session_id:session.id,machine_id:'fixture-host',machine_name:'Fixture host',address:'192.0.2.1',port:22,
+        ssh_username:'fixture',credential_id:'fixture-credential',run_as:'root',timeout_seconds:120,revision:'e'.repeat(64),script:'printf "%s" "approved fixture"',
+        reason:'Inspect fixture',status:'awaiting_approval',expires_at:new Date(Date.now()+300_000).toISOString(),exit_code:null,output_available:false};
+      sshCommands.set(session.id,record);
+      writeEvent(session,turn,res,'tool.call',{call_id,tool,input:{machine_id:record.machine_id,script_omitted:true}});
+      writeEvent(session,turn,res,'tool.result',{call_id,tool,status:'success',value:{proposal:{id,session_id:session.id,status:record.status}}});
     }
     writeEvent(session,turn,res,'assistant.message',{step:1,text:'## Final answer\n\nDone. `verified`'});
     writeEvent(session,turn,res,'turn.completed');res.end();session.status='idle';return;
@@ -353,10 +376,36 @@ try{
  await expect(unknown.getByRole('button',{name:'通过 SSH 只读核对'})).toHaveCount(0);
  expect(runtimeActions).toHaveLength(3);
  await screenshot('runtime-maintenance.png');
+ await box.fill('ssh command');
+ await assistant.getByRole('button',{name:'发送',exact:true}).click();
+ const commandCard=assistant.getByRole('region',{name:'SSH 命令',exact:true});
+ await expect(commandCard.getByText('Fixture host', {exact:false})).toBeVisible();
+ expect(sshActions).toHaveLength(0);
+ await commandCard.getByRole('button',{name:'审阅 SSH 命令'}).click();
+ const commandReview=page.getByRole('dialog',{name:'审阅 SSH 命令'});
+ await expect(commandReview).toContainText('以 root 执行');
+ await expect(commandReview).toContainText('fixture-credential');
+ await expect(commandReview).toContainText('printf "%s" "approved fixture"');
+ await expect(commandReview.getByRole('button',{name:'确认执行'})).toBeDisabled();
+ await screenshot('ssh-command-review.png');
+ await commandReview.getByRole('checkbox').check();
+ await commandReview.getByRole('button',{name:'确认执行'}).click();
+ await expect(commandCard.getByText('退出成功')).toBeVisible();
+ expect(sshActions).toEqual([{confirm:true,expected_revision:'e'.repeat(64),request_id:expect.stringMatching(/^[a-f0-9-]{36}$/)}]);
+ await commandCard.getByRole('button',{name:'查看命令输出'}).click();
+ const commandOutput=page.getByRole('dialog',{name:'SSH 命令输出'});
+ await expect(commandOutput).toContainText('verified fixture output');
+ await commandOutput.getByRole('textbox',{name:'交给助手分析的片段'}).fill('fixture output excerpt');
+ await commandOutput.getByRole('button',{name:'填入对话草稿'}).click();
+ await expect(box).toHaveValue(/fixture output excerpt/);
+ await expect(commandOutput).toBeHidden();
+ expect(turns.at(-1).text).toBe('ssh command');
+ await screenshot('ssh-command.png');
  user.role='member';
  await page.reload();
  await expect(assistant.locator('.lm-assistant-answer').last()).toContainText('Final answer');
  await expect(assistant.getByRole('region',{name:'Agent 运行权限维护'})).toHaveCount(0);
+ await expect(assistant.getByRole('region',{name:'SSH 命令',exact:true})).toHaveCount(0);
  expect(runtimeActions).toHaveLength(3);
  if(errors.length)throw Error(JSON.stringify(errors));
  const result={passed:true,turn_order:turns.map(item=>item.text),cancel_count:cancels.length,composer_width:composer.width,mobile_composer_width:mobileBox.width,mobile_theme:await page.evaluate(()=>document.documentElement.dataset.theme),attachment_kinds:attached.map(item=>item.kind),runtime_actions:runtimeActions.map(item=>item.action),page_errors:errors};

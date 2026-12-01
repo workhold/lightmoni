@@ -35,11 +35,22 @@ export interface SSHRunInput {
   /** Protected exec-channel input for fixed maintenance/enrollment; never log
    * this field or use it as an SSH password, argv, or environment variable. */
   stdin?: string;
+  /** Approved scripts receive a numeric exit status, including nonzero status. */
+  captureExitStatus?: boolean;
+  beforeStdin?: () => void;
   signal: AbortSignal;
   port: number;
   timeoutMs?: number;
 }
-export type SSHRunner = (input: SSHRunInput) => Promise<{ stdout: string; stderr: string; stages: string[] }>;
+export interface SSHRunResult {
+  stdout: string;
+  stderr: string;
+  stages: string[];
+  exitCode?: number | null;
+  outputTruncated?: boolean;
+}
+export const SSH_COMMAND_OUTPUT_BYTES = 16 << 10;
+export type SSHRunner = (input: SSHRunInput) => Promise<SSHRunResult>;
 const REMOTE_REASONS = ["agent_service_override_not_allowed", "ordinary_agent_privilege_violation", "agent_account_invalid", "ordinary_task_identity_check_failed", "agent_recovery_runtime_unavailable", "recovery_worker_running"] as const;
 export interface SSHRemoteFailure { remote_exit_code: number | null; remote_reason_code: typeof REMOTE_REASONS[number] | "remote_command_failed" }
 export class SSHError extends Error {
@@ -102,7 +113,13 @@ async function fixedCommandSSHRunner(input: SSHRunInput) {
   let mismatch = false;
   let verifiedHostKey: Buffer | undefined;
   let stdout = "", stderr = "";
-  const finish = (error?: SSHError, result?: { stdout: string; stderr: string; stages: string[] }) => {
+  let capturedStdout: Buffer = Buffer.alloc(0), capturedStderr: Buffer = Buffer.alloc(0), outputTruncated = false;
+  const append = (current: Buffer, chunk: Buffer) => {
+    const remaining = SSH_COMMAND_OUTPUT_BYTES - current.length;
+    if (chunk.length > remaining) outputTruncated = true;
+    return remaining ? Buffer.concat([current, chunk.subarray(0, remaining)]) : current;
+  };
+  const finish = (error?: SSHError, result?: SSHRunResult) => {
     if (settled) return;
     settled = true;
     if (timer) clearTimeout(timer);
@@ -111,9 +128,9 @@ async function fixedCommandSSHRunner(input: SSHRunInput) {
     if (error) rejectPromise?.(error);
     else resolvePromise?.(result!);
   };
-  let resolvePromise: ((value: { stdout: string; stderr: string; stages: string[] }) => void) | undefined;
+  let resolvePromise: ((value: SSHRunResult) => void) | undefined;
   let rejectPromise: ((error: SSHError) => void) | undefined;
-  const promise = new Promise<{ stdout: string; stderr: string; stages: string[] }>((resolve, reject) => {
+  const promise = new Promise<SSHRunResult>((resolve, reject) => {
     resolvePromise = resolve; rejectPromise = reject;
   });
   const abort = () => finish(new SSHError(input.signal.aborted ? "cancelled" : "timed_out"));
@@ -133,16 +150,30 @@ async function fixedCommandSSHRunner(input: SSHRunInput) {
     client.exec(input.command, (error, stream) => {
       if (error || !stream) return finish(new SSHError("ssh_failed"));
       if (!stillVerified()) { stream.destroy(); return finish(new SSHError("ssh_failed")); }
-      stream.on("data", (chunk: Buffer) => { stdout = (stdout + chunk.toString()).slice(-12_000); });
-      stream.stderr.on("data", (chunk: Buffer) => { stderr = (stderr + chunk.toString()).slice(-12_000); });
+      stream.on("data", (chunk: Buffer) => {
+        if (input.captureExitStatus) capturedStdout = append(capturedStdout, chunk);
+        else stdout = (stdout + chunk.toString()).slice(-12_000);
+      });
+      stream.stderr.on("data", (chunk: Buffer) => {
+        if (input.captureExitStatus) capturedStderr = append(capturedStderr, chunk);
+        else stderr = (stderr + chunk.toString()).slice(-12_000);
+      });
       stream.on("error", () => finish(new SSHError("ssh_failed")));
       stream.on("close", (code: number | null) => {
+        const stages = ["checking_host_key", "host_key_confirmed", "connecting_ssh", "remote_command_completed"];
+        if (input.captureExitStatus) {
+          const exitCode = typeof code === "number" && Number.isInteger(code) && code >= 0 && code <= 255 ? code : null;
+          return finish(undefined, { stdout: capturedStdout.toString(), stderr: capturedStderr.toString(), stages, exitCode, outputTruncated });
+        }
         if (code !== 0) return finish(remoteSSHFailure(code, stdout, stderr));
-        finish(undefined, { stdout, stderr, stages: ["checking_host_key", "host_key_confirmed", "connecting_ssh", "remote_command_completed"] });
+        finish(undefined, { stdout, stderr, stages });
       });
       // Only the fixed command's input is sent here. Password authentication
       // is performed by ssh2.connect() below, before this channel exists.
-      stream.end(input.stdin ?? (input.enrollmentToken == null ? undefined : input.enrollmentToken + "\n"));
+      try {
+        input.beforeStdin?.();
+        stream.end(input.stdin ?? (input.enrollmentToken == null ? undefined : input.enrollmentToken + "\n"));
+      } catch { finish(new SSHError("ssh_failed")); }
     });
   });
   try {

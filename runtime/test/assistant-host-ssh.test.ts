@@ -1,8 +1,12 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { once } from "node:events";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test, type TestContext } from "node:test";
+import { registerAssistant, type Runtime } from "../src/assistant/index.js";
 import { monitoringTools } from "../src/assistant/tools.js";
 import { registerManagedMachines } from "../src/server/managed-machines.js";
 import { assertNoPendingAgentRuntime } from "../src/server/machine-agent-runtime-guard.js";
@@ -21,24 +25,31 @@ const observation = [
   "docker_load=unknown", "docker_active=unknown", "",
 ].join("\n");
 
-async function fixture(t: TestContext) {
+async function fixture(t: TestContext, runtime?: Runtime) {
   const db = new DB(":memory:"), router = new Router();
   db.exec(
     "CREATE TABLE users(id TEXT PRIMARY KEY,role TEXT,active INTEGER);" +
-    "INSERT INTO users VALUES('admin','admin',1);" +
+    "INSERT INTO users VALUES('admin','admin',1),('other','admin',1),('member','member',1);" +
     "CREATE TABLE agents(id TEXT PRIMARY KEY,last_seen TEXT NOT NULL DEFAULT '',heartbeat TEXT NOT NULL DEFAULT '{}');",
   );
   const deps = {
     db, router, ...cipher(Buffer.alloc(32, 35)), now: () => new Date(now),
     auth: {
-      user: () => admin,
+      user: (req: { headers: { cookie?: string } }) => {
+        if (req.headers.cookie === "lm_session=other") return { id: "other", name: "Other", role: "admin" };
+        if (req.headers.cookie === "lm_session=member") return { id: "member", name: "Member", role: "member" };
+        return admin;
+      },
       requireAdmin: (ctx: { user: { role: string } }) => { if (ctx.user.role !== "admin") fail(403, "administrator required"); },
     },
     externalURL: "https://center.example.test",
     logger: { info() {}, warn() {}, error() {} },
   } as unknown as Dependencies;
   router.auth = deps.auth;
+  router.externalURL = deps.externalURL;
   const machines = registerManagedMachines(deps);
+  const assistant = runtime ? registerAssistant(deps, { machines, runtime }) : undefined;
+  await assistant?.start?.();
   const server = createServer(async (req, res) => {
     if (!(await router.handle(req, res))) {
       res.writeHead(404);
@@ -48,16 +59,22 @@ async function fixture(t: TestContext) {
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
   t.after(async () => {
+    await assistant?.close?.();
     await machines.close?.();
     server.closeAllConnections();
     await new Promise<void>(resolve => server.close(() => resolve()));
     db.close();
   });
-  const request = async (method: string, path: string, body?: Record<string, unknown>) => {
+  const response = async (method: string, path: string, body?: Record<string, unknown>, headers?: Record<string, string>) => {
     const url = `http://127.0.0.1:${(server.address() as { port: number }).port}/api/v1${path}`;
-    const response = await fetch(url, { method, headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
-    const data = await response.json();
-    assert.ok(response.ok, String(data.error));
+    return fetch(url, {method, headers: {
+      "content-type": "application/json", cookie: "lm_session=fixture", origin: deps.externalURL, ...headers,
+    }, body: JSON.stringify(body)});
+  };
+  const request = async (method: string, path: string, body?: Record<string, unknown>) => {
+    const result = await response(method, path, body);
+    const data = await result.json();
+    assert.ok(result.ok, String(data.error));
     return data;
   };
   const registerHost = async (ssh: Awaited<ReturnType<typeof passwordSSHServer>>, retention = "permanent") => {
@@ -65,12 +82,12 @@ async function fixture(t: TestContext) {
     const account = await request("POST", `/machines/${id}/accounts`, { username: ssh.username, make_default: true });
     const credentialPath = `/machines/${id}/accounts/${account.id}/credentials`;
     const bound = await request("POST", credentialPath, { method: "password", retention, secret: ssh.password });
-    return { id, credentialID: bound.credential_id, credentialPath: `${credentialPath}/${bound.credential_id}` };
+    return { id, credentialID: bound.credential_id, libraryID: bound.connection_credential_id, credentialPath: `${credentialPath}/${bound.credential_id}` };
   };
   const tools = monitoringTools(deps, { machines });
   const diagnose = tools.find(tool => tool.name === "diagnose_managed_machine_ssh")!;
   const maintenance = tools.find(tool => tool.name === "get_agent_runtime_maintenance")!;
-  return { db, machines, request, registerHost, diagnose, maintenance };
+  return { db, machines, response, request, registerHost, diagnose, maintenance };
 }
 
 test("fixed diagnostic script projects metrics and systemd states without remote text", () => {
@@ -178,4 +195,169 @@ test("an in-flight diagnostic excludes other SSH operations and releases the lan
     await pending;
     assert.equal((await f.request("GET", path)).busy, false);
   }
+});
+
+const scriptedTurn = (command: () => Record<string, unknown>, save: (value: any) => void): Runtime =>
+  async (input, _signal, tool, emit) => {
+    const name = input.messages.at(-1)?.content === "read receipt" ? "get_ssh_command" : "propose_ssh_command";
+    const args = command(), id = "fixture-call-" + input.messages.length;
+    assert.ok(input.tools.some(tool => tool.name === name));
+    assert.ok(!input.tools.some(tool => /(?:apply|execute)_ssh_command/.test(tool.name)));
+    await emit({ type: "event", name: "tool.call", data: { call_id: id, tool: name, input: args } });
+    const value = await tool!(name, args);
+    save(value.proposal);
+    await emit({ type: "event", name: "tool.result", data: { call_id: id, tool: name, status: "success", value } });
+    await emit({ type: "checkpoint", messages: [
+      { role: "assistant", content: "", tool_calls: [{ id, type: "function", function: { name, arguments: JSON.stringify(args) } }] },
+      { role: "tool", tool_call_id: id, content: JSON.stringify(value) },
+    ] });
+  };
+
+async function commandSession(f: Awaited<ReturnType<typeof fixture>>) {
+  await f.request("PUT", "/assistant/config", {
+    enabled: true, base_url: "http://127.0.0.1:9999/v1", protocol: "openai-chat-completions",
+    model: "fixture", api_key: "isolated-model-config",
+  });
+  const session = await f.request("POST", "/assistant/sessions", { title: "SSH fixture" });
+  const base = `/assistant/sessions/${session.id}`;
+  const turn = async (text: string) => {
+    const response = await f.response("POST", base + "/turns", { text });
+    const stream = await response.text();
+    assert.equal(response.status, 200, stream);
+    assert.match(stream, /turn.completed/);
+    return stream;
+  };
+  return { base, id: session.id, turn };
+}
+
+async function commandDone(f: Awaited<ReturnType<typeof fixture>>, path: string) {
+  for (let attempt = 0; attempt < 100; attempt++) {
+    const record = await f.request("GET", path);
+    if (record.status !== "running") return record;
+    await new Promise(resolve => setTimeout(resolve, 15));
+  }
+  throw Error("SSH command fixture timed out");
+}
+
+test("administrator reviews a full script and executes it once through SSH without an Agent", async t => {
+  const temp = mkdtempSync(join(tmpdir(), "lightmoni-approved-ssh-"));
+  t.after(() => rmSync(temp, { recursive: true, force: true }));
+  const script = "printf '%s\\n' reviewed-content > result.txt\ncat result.txt\nprintf '%s\\n' 'password=placeholder-sensitive' >&2\n";
+  let proposal: any, draft: Record<string, unknown>;
+  const received: string[] = [];
+  const ssh = await passwordSSHServer(t, { exec: (command, stream) => {
+    assert.equal(command, "exec /bin/sh -s");
+    let stdin = "";
+    stream.on("data", (data: Buffer) => { stdin += data.toString(); });
+    stream.on("end", () => {
+      received.push(stdin);
+      assert.equal(stdin, script);
+      assert.ok(f.db.get("SELECT 1 FROM assistant_ssh_commands WHERE id=? AND dispatched_at<>''", proposal.id));
+      const run = spawnSync("/bin/sh", ["-s"], { cwd: temp, input: stdin, encoding: "utf8", timeout: 1000 });
+      stream.write(run.stdout);
+      stream.stderr.write(run.stderr);
+      stream.exit(run.status);
+      stream.end();
+    });
+  } });
+  const f = await fixture(t, scriptedTurn(() => draft, value => { proposal = value; }));
+  const host = await f.registerHost(ssh), conversation = await commandSession(f);
+  f.db.run("UPDATE managed_machines SET host_key_fingerprint=? WHERE id=?", ssh.pin, host.id);
+  assert.equal(f.machines.get(host.id).agent_id, "");
+  draft = {machine_id: host.id, script, reason: "Write an isolated fixture file"};
+  const turn = await conversation.turn("review an SSH command");
+  assert.doesNotMatch(turn, /reviewed-content|placeholder-sensitive/);
+  assert.deepEqual(ssh.commands, []);
+  const path = `${conversation.base}/ssh-commands/${proposal.id}`;
+  const reviewed = await f.request("GET", path);
+  assert.equal(reviewed.script, script);
+  assert.equal(reviewed.ssh_username, ssh.username);
+  assert.equal(reviewed.port, ssh.port);
+  const payload = { confirm: true, expected_revision: reviewed.revision, request_id: "review-1" };
+  for (const headers of [{ cookie: "lm_session=other" }, { cookie: "lm_session=member" },
+    { authorization: "Bearer fixture" }, { origin: "https://untrusted.example.test" }, { cookie: "" }])
+    assert.ok([403, 404].includes((await f.response("POST", path + "/apply", payload, headers)).status));
+  assert.equal((await f.response("POST", path + "/apply", { ...payload, expected_revision: "changed" })).status, 409);
+  assert.equal((await f.response("POST", path + "/apply", { ...payload, confirm: false })).status, 400);
+  assert.deepEqual(ssh.commands, []);
+  await f.request("POST", path + "/apply", payload);
+  await f.request("POST", path + "/apply", payload);
+  assert.equal((await f.response("POST", path + "/apply", { ...payload, request_id: "other-1" })).status, 409);
+  const complete = await commandDone(f, path);
+  assert.equal(complete.status, "succeeded");
+  assert.equal(complete.exit_code, 0);
+  assert.equal(readFileSync(join(temp, "result.txt"), "utf8"), "reviewed-content\n");
+  assert.deepEqual(received, [script]);
+  const outputResponse = await f.response("GET", path + "/output");
+  assert.equal(outputResponse.headers.get("cache-control"), "no-store");
+  assert.deepEqual(await outputResponse.json(), { id: proposal.id, stdout: "reviewed-content\n", stderr: "password=[redacted]\n", truncated: false });
+  const record = await f.request("GET", conversation.base);
+  assert.doesNotMatch(JSON.stringify(record), /reviewed-content|placeholder-sensitive/);
+  const saved = f.db.get<{ plan_encrypted: string; output_encrypted: string }>(
+    "SELECT plan_encrypted,output_encrypted FROM assistant_ssh_commands WHERE id=?", proposal.id,
+  );
+  assert.doesNotMatch(JSON.stringify(saved), /reviewed-content|placeholder-sensitive/);
+  draft = { id: proposal.id };
+  const read = await conversation.turn("read receipt");
+  assert.match(read, /succeeded/);
+  assert.doesNotMatch(read, /reviewed-content|placeholder-sensitive/);
+});
+
+test("SSH command holds the host lane, rejects stale approval and distinguishes nonzero and unknown exits", async t => {
+  let proposal: any, draft: Record<string, unknown>, transport: "nonzero" | "unknown" | "hold" = "nonzero";
+  let held: (() => void) | undefined;
+  const ssh = await passwordSSHServer(t, { exec: (command, stream) => {
+    assert.match(command, /exec sudo -n -- \/bin\/sh -s/);
+    stream.on("data", () => {});
+    stream.on("end", () => {
+      if (transport === "hold") { held?.(); return; }
+      if (transport === "nonzero") {
+        stream.write("x".repeat(40_000));
+        stream.stderr.write("fixture rejected change");
+        stream.exit(17);
+      }
+      stream.end();
+    });
+  } });
+  const f = await fixture(t, scriptedTurn(() => draft, value => { proposal = value; }));
+  const host = await f.registerHost(ssh), conversation = await commandSession(f);
+  f.db.run("UPDATE managed_machines SET host_key_fingerprint=? WHERE id=?", ssh.pin, host.id);
+  draft = { machine_id: host.id, script: "printf '%s\\n' fixture\n", reason: "Inspect the isolated account", run_as: "root" };
+  const draftPlan = async () => {
+    await conversation.turn("review a root test");
+    const path = `${conversation.base}/ssh-commands/${proposal.id}`;
+    const record = await f.request("GET", path);
+    return { path, payload: { confirm: true, expected_revision: record.revision, request_id: "review-1" } };
+  };
+  const stale = await draftPlan();
+  await f.request("PUT", `/connection-credentials/${host.libraryID}`, { name: "Rotated fixture", secret: ssh.password, retention: "permanent" });
+  const denied = await f.response("POST", stale.path + "/apply", stale.payload);
+  assert.equal(denied.status, 409);
+  assert.match(await denied.text(), /ssh_command_target_changed/);
+  assert.deepEqual(ssh.commands, []);
+  const failed = await draftPlan();
+  await f.request("POST", failed.path + "/apply", failed.payload);
+  assert.equal((await commandDone(f, failed.path)).exit_code, 17);
+  const output = await f.request("GET", failed.path + "/output");
+  assert.equal(output.stderr, "fixture rejected change");
+  assert.equal(Buffer.byteLength(output.stdout), 16 << 10);
+  assert.equal(output.truncated, true);
+  transport = "unknown";
+  const unknown = await draftPlan();
+  await f.request("POST", unknown.path + "/apply", unknown.payload);
+  assert.equal((await commandDone(f, unknown.path)).status, "unknown");
+  await f.request("POST", unknown.path + "/apply", unknown.payload);
+  assert.equal(ssh.commands.length, 2);
+  transport = "hold";
+  const pending = await draftPlan(), blocked = await draftPlan();
+  const sent = new Promise<void>(resolve => { held = resolve; });
+  await f.request("POST", pending.path + "/apply", pending.payload);
+  await sent;
+  assert.equal((await f.request("GET", `/machines/${host.id}/busy`)).holder, "ssh-command");
+  assert.equal((await f.response("POST", blocked.path + "/apply", blocked.payload)).status, 409);
+  assert.equal((await f.request("POST", blocked.path + "/cancel", {})).status, "cancelled");
+  await f.request("POST", pending.path + "/cancel", {});
+  assert.equal((await commandDone(f, pending.path)).status, "unknown");
+  assert.equal((await f.request("GET", `/machines/${host.id}/busy`)).busy, false);
+  assert.equal(ssh.commands.length, 3);
 });

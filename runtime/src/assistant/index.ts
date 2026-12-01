@@ -59,6 +59,8 @@ import { AlertProposalService } from "./alert-proposals.js";
 import { alertTools } from "./alert-tools.js";
 import { operationTools } from "./operation-tools.js";
 import { TaskProposalService, taskTools } from "./task-tools.js";
+import { SSHCommandService, SSH_COMMAND_PROPOSAL_TOOL, omitSSHProposalScripts, sshCommandTools, sshProposalInputMetadata } from "./ssh-commands.js";
+import { checkRequestOrigin, HTTPError } from "../shared/http.js";
 import type { CapabilityDispatcher } from "../capabilities/index.js";
 import type { TaskRunStore } from "../server/task-center.js";
 import type { OperationsStore } from "../operations/types.js";
@@ -299,10 +301,12 @@ export function registerAssistant(
     ? options.alertProposals ?? new AlertProposalService(deps.db, options.alerts, deps.now, deps.encrypt, deps.decrypt)
     : undefined;
   const taskProposals = options.taskProposals ?? (options.taskCenter ? new TaskProposalService(deps, options.taskCenter) : undefined);
+  const sshCommands = options.machines ? new SSHCommandService(deps, options.machines) : undefined;
   const tools =
     options.tools ??
     [
       ...(options.operations ? operationTools(options.operations).filter(tool => !options.capabilities || !["list_operations_resources", "get_operations_run", "propose_operations_action"].includes(tool.name)) : []),
+      ...(sshCommands ? sshCommandTools(sshCommands) : []),
       ...(options.capabilities ? options.capabilities.assistantTools() : taskProposals ? taskTools(taskProposals) : []),
       ...monitoringTools(deps, {
         ...(options.telemetry ? { telemetry: options.telemetry } : {}),
@@ -371,6 +375,44 @@ export function registerAssistant(
     store.put(key(session.user_id, session.id), session);
   };
   const route = "/api/v1/assistant";
+  if (sshCommands) {
+    const commandRoute = route + "/sessions/:id/ssh-commands/:commandId";
+    const commandSession = (ctx: Context, write = false) => {
+      admin(ctx);
+      const actor = deps.auth.user(ctx.req);
+      if (ctx.req.headers.authorization !== undefined ||
+          !ctx.req.headers.cookie?.split(";").some(part => part.trim().startsWith("lm_session=")) ||
+          actor?.id !== ctx.user.id || actor.role !== "admin")
+        throw new AssistantError(403, "human_admin_session_required");
+      if (write) {
+        try { checkRequestOrigin(ctx.req, deps.externalURL, true); }
+        catch (error) {
+          if (error instanceof HTTPError) throw new AssistantError(error.status, error.message);
+          throw error;
+        }
+      }
+      if (!store.hasRecord(key(ctx.user.id, ctx.params.id))) throw new AssistantError(404, "assistant session not found");
+      ctx.res.setHeader("Cache-Control", "no-store");
+    };
+    deps.router.get(commandRoute, safe(ctx => {
+      commandSession(ctx);
+      ctx.json(sshCommands.review(ctx.user, ctx.params.id, ctx.params.commandId));
+    }, "cannot read SSH command"));
+    deps.router.get(commandRoute + "/output", safe(ctx => {
+      commandSession(ctx);
+      ctx.json(sshCommands.output(ctx.user, ctx.params.id, ctx.params.commandId));
+    }, "cannot read SSH command output"));
+    deps.router.post(commandRoute + "/apply", safe(async ctx => {
+      const input = await body(ctx, ["confirm", "expected_revision", "request_id"], 1024);
+      commandSession(ctx, true);
+      ctx.json(sshCommands.apply(ctx.user, ctx.params.id, ctx.params.commandId, input), 202);
+    }, "cannot approve SSH command"));
+    deps.router.post(commandRoute + "/cancel", safe(async ctx => {
+      await body(ctx, [], 1024);
+      commandSession(ctx, true);
+      ctx.json(sshCommands.cancel(ctx.user, ctx.params.id, ctx.params.commandId));
+    }, "cannot cancel SSH command"));
+  }
   deps.router.get(route + "/task-proposals/:id", safe((ctx) => {
     admin(ctx);
     if (!taskProposals) throw new AssistantError(503, "任务中心尚未接入");
@@ -593,6 +635,11 @@ export function registerAssistant(
       if (!value || typeof value !== "object") return;
       const proposalID = value.proposal?.id ?? value.id ?? value.run?.id;
       try {
+        if ((event.data.tool === SSH_COMMAND_PROPOSAL_TOOL || event.data.tool === "get_ssh_command") && sshCommands
+          && ctx.user.role === "admin" && typeof proposalID === "string") {
+          const command = sshCommands.get(ctx.user, session.id, proposalID);
+          return command.status === "awaiting_approval" && Date.parse(command.expires_at) > deps.now().getTime();
+        }
         if (event.data.tool === "propose_alert_change" && alertProposals && typeof value.proposal?.id === "string") {
           const proposal = alertProposals.get(ctx.user, value.proposal.id);
           return proposal.status === "awaiting_approval" && Date.parse(proposal.expires_at) > deps.now().getTime();
@@ -1351,7 +1398,7 @@ export function registerAssistant(
                 if (checkpointCredential(messages, cfg.api_key || ""))
                   throw Error("model response contained protected credentials");
                 validateCheckpoint(messages, checkpointLength);
-                const combined = [...base, ...messages];
+                const combined = [...base, ...omitSSHProposalScripts(messages)];
                 validateMetadata(combined);
                 value.messages = structuredClone(combined);
                 checkpointLength = messages.length;
@@ -1359,7 +1406,9 @@ export function registerAssistant(
               } else if (frame.type === "event") {
                 if (credential(frame.data, cfg.api_key || ""))
                   throw Error("model response contained protected credentials");
-                emit(frame.name!, frame.data || {});
+                const data = frame.data || {};
+                emit(frame.name!, frame.name === "tool.call" && data.tool === SSH_COMMAND_PROPOSAL_TOOL
+                  ? { ...data, input: sshProposalInputMetadata(data.input) } : data);
               } else throw Error("unexpected assistant runtime event");
             },
           );
@@ -1419,6 +1468,7 @@ export function registerAssistant(
   return {
     start() {
       store.recover();
+      sshCommands?.start();
     },
     async close() {
       stopping = true;
@@ -1426,7 +1476,7 @@ export function registerAssistant(
       await Promise.all(
         [...active.values()]
           .map((r) => r.done)
-          .concat(codeTasks ? [codeTasks.close()] : []),
+          .concat(codeTasks ? [codeTasks.close()] : [], sshCommands ? [sshCommands.close()] : []),
       );
     },
   };

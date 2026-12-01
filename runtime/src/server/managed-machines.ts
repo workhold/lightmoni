@@ -35,7 +35,7 @@ import type {
   AgentEnrollmentIssued,
 } from "./agent-credentials.js";
 
-import { defaultSSHRunner, SSHError, preflightCommand, parsePreflight, unavailableSSHDiscovery, unknownSSHPrivilege, sshAccountSnapshot,sshCredentialRevision,assertSSHAccount,type SSHPrivilegeProbe, type SSHDiscovery, type SSHRunner } from "./machine-ssh.js";
+import { defaultSSHRunner, SSHError, preflightCommand, parsePreflight, unavailableSSHDiscovery, unknownSSHPrivilege, sshAccountSnapshot,sshCredentialRevision,assertSSHAccount, SSH_COMMAND_OUTPUT_BYTES, type SSHPrivilegeProbe, type SSHDiscovery, type SSHRunResult, type SSHRunner } from "./machine-ssh.js";
 export type { SSHRunInput, SSHRunner } from "./machine-ssh.js";
 
 class InstallationAccountError extends HTTPError {
@@ -194,6 +194,20 @@ export interface InstallPlanInput {
   check_id: string; credential_id?: string; version: string; arch: string; initial_label_id?: string; runtime_mode?: 'root'|'user';
 }
 
+export interface SSHCommandTarget {
+  machine_id: string;
+  machine_name: string;
+  address: string;
+  port: number;
+  credential_id: string;
+  ssh_username: string;
+  revision: string;
+}
+export interface SSHCommandConnection {
+  execute(input: { script: string; runAs: "login" | "root"; timeoutMs: number; signal: AbortSignal; beforeStdin: () => void }): Promise<SSHRunResult>;
+  release(): void;
+}
+
 export interface ManagedMachineStore {
   agentUpdates?: AgentUpdateStore;
   registerExecutorBootstrap(store: PrivilegedExecutorStore): Module;
@@ -206,6 +220,8 @@ export interface ManagedMachineStore {
     machine_id: string; transport: "ssh"; observed_at: string;
   } & ReturnType<typeof parseSSHDiagnostic>>;
   assistantRuntimeMaintenance(machineID: string, actorID: string, planID?: string): ReturnType<typeof agentRuntimeMaintenanceReference>;
+  snapshotSSHCommand(machineID: string, actorID: string, credentialID?: string): SSHCommandTarget;
+  acquireSSHCommand(target: SSHCommandTarget, actorID: string, invalidate: () => void): SSHCommandConnection;
   installationPreflight(machineID:string,input:{selection:'auto'|'manual';credential_id?:string},actorID:string,signal?:AbortSignal):Promise<SSHCheckResult>;
   assistantPlan(machineID: string, input: InstallPlanInput, actorID: string): Record<string, any>;
   assistantDeployment(deploymentID: string): Record<string, any>;
@@ -364,7 +380,7 @@ export function registerManagedMachines(deps: Dependencies, options: ManagedMach
     const lane = busy.get(machineID);
     if (!lane) return { machine_id: machineID, released: false };
     busy.delete(machineID);
-    if (lane.holder === "ssh-diagnostics") sshLeases.get(machineID)?.invalidate();
+    if (lane.holder === "ssh-diagnostics" || lane.holder === "ssh-command") sshLeases.get(machineID)?.invalidate();
     deps.logger.warn({ event: "machine_busy_release", machine_id: machineID, holder: lane.holder, since: iso(new Date(lane.since)), actor_id: actor, reason });
     return { machine_id: machineID, released: true, holder: lane.holder, since: iso(new Date(lane.since)) };
   };
@@ -677,13 +693,16 @@ export function registerManagedMachines(deps: Dependencies, options: ManagedMach
       return envelope.secret;
     } catch { fail(500, "凭据解密或绑定校验失败，请重新登记私钥"); }
   };
+  // An encrypted envelope changes even when a permanent password has no public fingerprint.
+  const automatedBindingRevision = (credential: Record<string, any>) =>
+    hash(JSON.stringify([sshCredentialRevision(credential), credential.secret_encrypted]));
   const acquireSSHLease = (
     machineID: string,
     credentialID: string | undefined,
     invalidate: () => void,
-    diagnosticAuthority?: () => boolean,
+    automated?: { holder: "ssh-diagnostics" | "ssh-command"; authorized: () => boolean },
   ): TerminalLease => {
-    if (diagnosticAuthority) {
+    if (automated?.holder === "ssh-diagnostics") {
       // A durable maintenance fence can outlive the active SSH connection.
       cleanupInvalidCredentials();
       if (busy.has(machineID)) fail(409, "machine_busy");
@@ -692,10 +711,10 @@ export function registerManagedMachines(deps: Dependencies, options: ManagedMach
       assertNoPendingAgentUpdate(db, "", machineID);
     }
     const { machine, credential } = sshCredential(machineID, credentialID, true);
-    if (diagnosticAuthority && credential.retention === "one_time") fail(409, "reusable_ssh_credential_required");
-    const bindingRevision=sshCredentialRevision(credential);
-    const authorized = () => !released && (!diagnosticAuthority ||
-      busy.get(machineID) === lane && diagnosticAuthority());
+    if (automated && credential.retention === "one_time") fail(409, "reusable_ssh_credential_required");
+    const credentialRevision = automated ? automatedBindingRevision : sshCredentialRevision;
+    const bindingRevision = credentialRevision(credential);
+    const authorized = () => !released && (!automated || busy.get(machineID) === lane && automated.authorized());
     const lease: TerminalLease = {
       machine, credentialID: credential.id, credentialMethod: credential.method,
       privateKey: credential.method === "ssh_key" ? decryptKey(machineID, credential) : "",
@@ -708,7 +727,7 @@ export function registerManagedMachines(deps: Dependencies, options: ManagedMach
           // only the SSH target and credential binding are relevant here.
           const target=db.get<any>('SELECT address,port,connection_method,host_key_fingerprint,ssh_target_generation FROM managed_machines WHERE id=?',machineID);
           const current=ensureCredential(machineID, credential.id, false);
-          return !!target&&targetRevision(target)===revision&&sshCredentialRevision(current)===bindingRevision;
+          return !!target&&targetRevision(target)===revision&&credentialRevision(current)===bindingRevision;
         } catch { return false; }
       },
       verifyHostKey(key) {
@@ -732,7 +751,7 @@ export function registerManagedMachines(deps: Dependencies, options: ManagedMach
     };
     let revision = targetRevision(machine);
     let released = false;
-    const lane = holdBusy(busy, machineID, diagnosticAuthority ? "ssh-diagnostics" : "terminal", now().getTime());
+    const lane = holdBusy(busy, machineID, automated?.holder ?? "terminal", now().getTime());
     const connection = { credentialID: credential.id, invalidate };
     sshLeases.set(machineID, connection);
     return lease;
@@ -762,7 +781,9 @@ export function registerManagedMachines(deps: Dependencies, options: ManagedMach
     requireActiveAdmin(actorID);
     signal.throwIfAborted();
     const invalidation = new AbortController();
-    const lease = acquireSSHLease(machineID, undefined, () => invalidation.abort(), () => activeAdmin(actorID));
+    const lease = acquireSSHLease(machineID, undefined, () => invalidation.abort(), {
+      holder: "ssh-diagnostics", authorized: () => activeAdmin(actorID),
+    });
     try {
       const output = await (options.sshRunner ?? defaultSSHRunner)({
         machine: lease.machine,
@@ -790,6 +811,63 @@ export function registerManagedMachines(deps: Dependencies, options: ManagedMach
   const assistantRuntimeMaintenance: ManagedMachineStore["assistantRuntimeMaintenance"] = (machineID, actorID, planID) => {
     requireActiveAdmin(actorID);
     return agentRuntimeMaintenanceReference(db, machineID, planID);
+  };
+  const snapshotSSHCommand: ManagedMachineStore["snapshotSSHCommand"] = (machineID, actorID, credentialID) => {
+    requireActiveAdmin(actorID);
+    const { machine, credential } = sshCredential(machineID, credentialID, true);
+    if (!machine.host_key_fingerprint) fail(409, "ssh_host_key_required");
+    if (credential.retention === "one_time") fail(409, "reusable_ssh_credential_required");
+    return {
+      machine_id: machineID, machine_name: machine.name, address: machine.address, port: machine.port,
+      credential_id: credential.id, ssh_username: machine.username,
+      revision: hash(JSON.stringify([targetRevision(machine), machine.name, automatedBindingRevision(credential)])),
+    };
+  };
+  const acquireSSHCommand: ManagedMachineStore["acquireSSHCommand"] = (target, actorID, invalidate) => {
+    const machineID = target.machine_id;
+    const current = snapshotSSHCommand(machineID, actorID, target.credential_id);
+    if (current.revision !== target.revision) fail(409, "ssh_command_target_changed");
+    const machine = get(machineID);
+    assertNoPendingAgentUpdate(db, machine.agent_id, machineID);
+    assertNoPendingMachineInstallation(db, machineID, machine.agent_id);
+    uninstallations.assertFree(machineID);
+    const lease = acquireSSHLease(machineID, target.credential_id, invalidate, {
+      holder: "ssh-command", authorized: () => activeAdmin(actorID),
+    });
+    return {
+      release: lease.release,
+      async execute(input) {
+        const result = await (options.sshRunner ?? defaultSSHRunner)({
+          machine: lease.machine, credentialID: lease.credentialID, privateKey: lease.privateKey,
+          ...(lease.password ? { password: lease.password } : {}),
+          verifyHostKey: lease.verifyHostKey, port: lease.machine.port, signal: input.signal, timeoutMs: input.timeoutMs,
+          command: input.runAs === "root"
+            ? 'if [ "$(id -u)" = 0 ]; then exec /bin/sh -s; else exec sudo -n -- /bin/sh -s; fi'
+            : "exec /bin/sh -s",
+          stdin: input.script,
+          captureExitStatus: true,
+          beforeStdin() {
+            input.signal.throwIfAborted();
+            if (!lease.valid()) fail(409, "ssh_command_target_changed");
+            lease.markUsed();
+            input.beforeStdin();
+          },
+        });
+        const protect = (value: string) => {
+          for (const secret of [lease.password, lease.privateKey]) if (secret) value = value.replaceAll(secret, "[redacted]");
+          return value.replace(/-----BEGIN [^-\r\n]*PRIVATE KEY-----[\s\S]*?(?:-----END [^-\r\n]*PRIVATE KEY-----|$)/g, "[redacted]")
+            .replace(/lm_(?:enroll|bootstrap|agent)_[A-Za-z0-9_-]+/g, "[redacted-token]")
+            .replace(/\b(Bearer|Basic)\s+[^\s,;'"]+/gi, "$1 [redacted]")
+            .replace(/((?:password|passwd|secret|token|api[_-]?key|authorization)["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;}]+)/gi, "$1[redacted]")
+            .replace(/[\u0000-\u0008\u000b-\u001f\u007f\u202a-\u202e\u2066-\u2069]/g, "");
+        };
+        const stdout = Buffer.from(protect(result.stdout)), stderr = Buffer.from(protect(result.stderr));
+        return {
+          ...result, stdout: stdout.subarray(0, SSH_COMMAND_OUTPUT_BYTES).toString(), stderr: stderr.subarray(0, SSH_COMMAND_OUTPUT_BYTES).toString(),
+          outputTruncated: !!result.outputTruncated || stdout.length > SSH_COMMAND_OUTPUT_BYTES || stderr.length > SSH_COMMAND_OUTPUT_BYTES,
+        };
+      },
+    };
   };
   const runSSH: SSHRunner = async input => {
     if(!input.credentialID)fail(400,'explicit_ssh_credential_required');
@@ -1280,7 +1358,7 @@ export function registerManagedMachines(deps: Dependencies, options: ManagedMach
     return { id: value.id, machine_id: value.machine_id, status: value.status, version: value.version, arch: value.arch, plan: parseJSON(value.plan_json, {}), receipt, error: value.error, created_at: value.created_at, started_at: value.started_at, finished_at: value.finished_at,
       enrollment_id:value.enrollment_id,execution_stage:value.execution_stage,resolved_at:value.resolved_at,resolved_by:value.resolved_by,resolution_reason:value.resolution_reason };
   };
-  return { list, get, assistantList, assistantGet, checkSSH, diagnoseSSH, assistantRuntimeMaintenance, installationPreflight, assistantPlan, assistantDeployment, acquireTerminal, agentUpdates,
+  return { list, get, assistantList, assistantGet, checkSSH, diagnoseSSH, assistantRuntimeMaintenance, snapshotSSHCommand, acquireSSHCommand, installationPreflight, assistantPlan, assistantDeployment, acquireTerminal, agentUpdates,
     registerExecutorBootstrap(store) {
       executorStore=store;
       const access={get,idle,revision:targetRevision,credential:sshCredential,authentication,markCredentialUsed,busy,runner:runSSH,safe,check:checkSSH};

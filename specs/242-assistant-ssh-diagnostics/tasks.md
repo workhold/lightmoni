@@ -25,3 +25,13 @@
 - [X] T009 更新架构基线，运行类型、版本及回归检查并写入 `specs/242-assistant-ssh-diagnostics/validation.md` 和 `docs/system-design.md`。
 
 US1 使用本地 SSH 回环验证，US2 使用账本原记录和浏览器夹具验证。两项交付均通过之后完成验收。只读命令脚本和账本投影可分别验证。卡片验收依赖工具引用和原生接口兼容。
+
+## US3 · 通用 SSH 运维
+
+- [X] T010 [US3] 扩展固定 SSH 连接器以记录脚本送达和数值退出，复用主机通道与账户凭据快照，见 `runtime/src/server/machine-ssh.ts`、`runtime/src/server/managed-machines.ts`。
+- [X] T011 [US3] 实现会话绑定的命令提案、审批状态、异步执行和加密输出，见 `runtime/src/assistant/ssh-commands.ts`、`runtime/src/assistant/index.ts`、`runtime/src/assistant/types.ts`。
+- [X] T012 [US3] 支持对话命令预览、审批、状态回读及输出摘录，见 `web/src/features/assistant/SSHCommandProgress.tsx` 和 `web/src/features/assistant/AssistantPage.tsx`。
+- [X] T013 [US3] 验证回环 SSH 执行、审批、轮换、中断和浏览器卡片，见 `runtime/test/assistant-host-ssh.test.ts` 与 `web/src/features/assistant/verify-conversation-ui.mjs`。
+- [X] T014 复验通用命令、类型和版本检查并记录至 `specs/242-assistant-ssh-diagnostics/validation.md`。
+
+US3 使用回环 SSH 和真实管理员会话独立验证。先完成 T010，再接入账本和卡片，随后运行浏览器与运行时验收。
