@@ -9,6 +9,7 @@ import { DB } from "../src/shared/sqlite.js";
 import { Router, fail } from "../src/shared/http.js";
 import { cipher, hash } from "../src/shared/crypto.js";
 import type { Dependencies } from "../src/shared/types.js";
+import { registerAssistant } from "../src/assistant/index.js";
 import { registerManagedMachines, type SSHRunner } from "../src/server/managed-machines.js";
 import { NodeStore } from "../src/server/nodes-model.js";
 import { createAgentUpdatesSchema } from "../src/server/machine-agent-updates.js";
@@ -869,6 +870,77 @@ test("persistent rollout serializes hosts, pauses on failure, resumes past ackno
   assert.equal((await f.request(`/agent-rollouts/${rolloutID}/resume`, "POST", { confirm: true })).status, 202);
   const done = await f.settle(two.id, second.update_id); assert.equal(done.status, "succeeded", JSON.stringify(done));
   assert.equal(f.calls.filter(input => input.machine.id === one.id && input.command.includes(".update-bootstrap")).length, 1);
+});
+
+test("assistant groups five individual upgrade drafts and requests one revision-bound rollout approval", async t => {
+  const f = await fixture(t, 1000);
+  f.db.exec("CREATE TABLE users(id TEXT PRIMARY KEY,role TEXT,active INTEGER); INSERT INTO users VALUES('admin','admin',1)");
+  const hosts = [];
+  for (let index=0; index<5; index++) hosts.push(await f.host("batch-" + index));
+  const toolName = "propose_agent_update", originalIDs: string[] = [];
+  const assistant = registerAssistant(f.deps, {machines:f.machines, runtime:async (_input,_signal,invoke,emit) => {
+    for (const [index,host] of hosts.entries()) {
+      const input = {machine_id:host.id,action:"upgrade",target_sha256:f.release.sha256}, call_id = "upgrade-" + index;
+      await emit({type:"event",name:"tool.call",data:{call_id,tool:toolName,input}});
+      const value = await invoke!(toolName,input);
+      originalIDs.push(value.id);
+      await emit({type:"event",name:"tool.result",data:{call_id,tool:toolName,status:"success",value}});
+    }
+  }});
+  await assistant.start?.();
+  f.deps.router.externalURL = f.deps.externalURL;
+  try {
+    await f.request("/assistant/config","PUT",{enabled:true,base_url:"http://127.0.0.1:9999/v1",
+      protocol:"openai-chat-completions",model:"fixture"});
+    const session = (await f.request("/assistant/sessions","POST",{title:"Five-host review"})).data;
+    const path = "/assistant/sessions/" + session.id;
+    const stream = await f.request(path+"/turns","POST",{text:"Prepare one approval for these five hosts."});
+    assert.match(stream.raw,/turn.completed/);
+    const history = (await f.request(path)).data;
+    assert.equal(history.status,"needs_action");
+    const batch = history.events.findLast((event: any) => event.type === "turn.completed").data.agent_rollout;
+    assert.deepEqual(batch.update_ids, originalIDs);
+    const rolloutPath = "/agent-rollouts/" + batch.id;
+    const planned = (await f.request(rolloutPath)).data;
+    assert.equal(planned.status,"awaiting_approval");
+    assert.deepEqual(planned.items.map((item: any) => item.machine_id),hosts.map(host=>host.id));
+    assert.equal(f.calls.filter(input=>input.command.includes(".update-bootstrap")).length,0);
+    assert.equal((await f.apply(hosts[0].id,originalIDs[0])).status,409);
+    const headers = {cookie:"lm_session=fixture",origin:f.deps.externalURL};
+    const approval = {confirm:true,expected_revision:planned.review_revision};
+    assert.equal((await f.request(rolloutPath+"/apply","POST",approval,{origin:f.deps.externalURL})).status,403);
+    assert.equal((await f.request(rolloutPath+"/apply","POST",{...approval,expected_revision:"stale"},headers)).status,409);
+    // Once approved, later hosts remain covered by the same approval even
+    // if the original window for confirming a draft passes while it runs.
+    let advanced = false;
+    f.setProbeHook(async () => { if (!advanced) { advanced = true; f.advance(901); } });
+    const accepted = await f.request(rolloutPath+"/apply","POST",approval,headers);
+    assert.equal(accepted.status,202,accepted.raw);
+    let result;
+    for (let attempt=0; attempt<150; attempt++) {
+      result = (await f.request(rolloutPath)).data;
+      if (result.status !== "running") break;
+      await new Promise(resolve => setTimeout(resolve,10));
+    }
+    assert.equal(result.status,"succeeded",JSON.stringify(result));
+    assert.deepEqual(result.items.map((item: any) => item.status),Array(5).fill("succeeded"));
+    const starts = f.calls.filter(input=>input.command.includes(".update-bootstrap"));
+    assert.deepEqual(starts.map(input=>input.machine.id),hosts.map(host=>host.id));
+    assert.equal((await f.request(rolloutPath+"/apply","POST",approval,headers)).status,409);
+    assert.equal((await f.request(path)).data.status,"idle");
+  } finally { await assistant.close?.(); }
+});
+
+test("assistant rollout reports the blocked machine and does not leave separately approvable plans", async t => {
+  const f=await fixture(t), first=await f.host("ready-host"), blocked=await f.host("blocked-host");
+  const now=f.deps.now().toISOString();
+  f.db.run("INSERT INTO machine_agent_runtime_plans(id,machine_id,agent_id,credential_id,status,revision,plan_json,created_by,created_at,expires_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+    "runtime-blocker",blocked.id,blocked.agent,blocked.credential,"unknown","fixture-revision","{}","admin",now,now);
+  await assert.rejects(f.machines.agentUpdates!.assistantPlanRollout([first.id,blocked.id],"admin",new AbortController().signal),
+    new RegExp(blocked.id + ".*agent_runtime_maintenance_pending"));
+  assert.equal(f.machines.agentUpdates!.pending(first.id),undefined);
+  assert.equal(f.db.get("SELECT 1 FROM agent_update_rollouts"),undefined);
+  assert.equal(f.calls.some(input=>input.command.includes(".update-bootstrap")),false);
 });
 
 test("rollout cancel affects only untouched plans; restart retains unknown operations and pauses batches", async t => {

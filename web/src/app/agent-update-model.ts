@@ -31,7 +31,7 @@ export interface AgentRolloutItem {
 export interface AgentRollout {
  id:string;status:'awaiting_approval'|'running'|'paused'|'succeeded'|'failed'|'cancelled';
  target_sha256?:string;target?:AgentRelease;items:AgentRolloutItem[];
- created_at:string;started_at?:string;finished_at?:string;error?:string;review_url?:string;
+ created_at:string;started_at?:string;finished_at?:string;error?:string;review_url?:string;review_revision?:string;
 }
 export interface AgentUpdateCredential {
  id:string;account_id:string;username:string;account_revision:number;name?:string;is_default?:boolean;method:string;retention?:string;expires_at:string;secret_fingerprint?:string;
@@ -50,6 +50,7 @@ export const updateStatusText=(status:string,t:(zh:string,en:string)=>string)=>(
 }[status]??status);
 export const updateStatusColor=(status:string)=>status==='succeeded'?'success':status==='failed'?'error':status==='unknown'||status==='rolled_back'?'warning':updateIsActive(status)?'processing':'default';
 export const updateMessageText=(message:string,t:(zh:string,en:string)=>string)=>({
+ 'agent_rollout_plan_changed':t('升级批次已变化，请刷新并重新审阅。','The upgrade batch changed. Refresh and review it again.'),
  '主机已有待审批、运行中或结果未知的 Agent 维护，请先取消、完成或核对':t('主机已有待审批、运行中或结果未知的 Agent 维护，请先取消、完成或核对','This host has Agent maintenance awaiting review, running, or with an unknown outcome. Cancel, finish, or verify it first.'),
  '平台在 Agent 维护期间重启，远端会按确认期限回退；请只读核对':t('平台在 Agent 维护期间重启，请只读核对原事务；维护进程已停止时可审阅恢复。','The platform restarted during Agent maintenance. Verify the original transaction read-only; review recovery if its process has stopped.'),
  '维护连接中断或回执无效；远端可能仍运行，请等待自动回退后只读核对':t('维护连接中断或回执无效，请只读核对原事务；维护进程可能仍在运行，停止后可审阅恢复。','The maintenance connection was interrupted or its receipt is invalid. Verify the original transaction read-only. Its process may still be running; review recovery once it has stopped.'),

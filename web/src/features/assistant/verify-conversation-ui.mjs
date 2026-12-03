@@ -17,6 +17,18 @@ const sessions=new Map([
 const turns=[];const cancels=[];const active=new Map();active.set('partial',{});const errors=[];
 const runtimeActions=[];
 const sshCommands=new Map(), sshActions=[];
+const sshBatches=new Map(), batchActions=[], rolloutActions=[];
+const rollout={id:'fixture-upgrade-rollout',status:'awaiting_approval',created_at:now,review_revision:'9'.repeat(64),
+ items:Array.from({length:5},(_,index)=>{
+  const machine_id='fixture-upgrade-host-'+index, machine_name='Upgrade host '+(index+1), update_id='fixture-upgrade-'+index;
+  return {machine_id,machine_name,update_id,status:'awaiting_approval',update:{
+   id:update_id,machine_id,action:'upgrade',status:'awaiting_approval',created_at:now,plan:{
+    machine:{id:machine_id,name:machine_name,address:'host-'+index+'.example.test',port:22},
+    ssh_account:{id:'fixture-account',username:'root',revision:1},current:{version:'0.1.0'},
+    target:{version:'0.1.1',arch:'amd64',sha256:'8'.repeat(64)},steps:['Switch runtime'],expires_at:new Date(Date.now()+600_000).toISOString(),
+   },
+  }};
+ })};
 const runtimePlans=new Map([
  ['review-runtime',{status:'awaiting_approval',expires_at:new Date(Date.now()+600_000).toISOString(),revision:'a'.repeat(64)}],
  ['expired-runtime',{status:'awaiting_approval',expires_at:now,revision:'b'.repeat(64)}],
@@ -40,9 +52,32 @@ const server=createServer(async(req,res)=>{
   if(req.method==='GET'&&path==='/api/v1/auth/providers')return json(res,[]);
   if(req.method==='GET'&&path==='/api/v1/auth/me')return json(res,user);
   if(req.method==='GET'&&path==='/api/v1/catalog/tables')return json(res,[]);
+  const batchMatch=path.match(/^\/api\/v1\/assistant\/sessions\/([^/]+)\/ssh-command-batches\/([^/]+)(?:\/(apply))?$/);
+  if(batchMatch){
+   const [,session,id,action]=batchMatch, record=sshBatches.get(session);
+   if(!record||record.id!==id)return json(res,{error:'SSH batch not found'},404);
+   if(req.method==='GET'&&!action)return json(res,record);
+   if(req.method==='POST'&&action==='apply'){
+    let raw='';for await(const chunk of req)raw+=chunk;batchActions.push(JSON.parse(raw));
+    record.status='succeeded';
+    for(const command of record.commands)Object.assign(command,{status:'succeeded',exit_code:0,output_available:true});
+    return json(res,record,202);
+   }
+  }
+  if(req.method==='GET'&&path==='/api/v1/agent-rollouts/'+rollout.id)return json(res,rollout);
+  const upgrade=rollout.items.find(item=>path==='/api/v1/machines/'+item.machine_id+'/agent-updates/'+item.update_id);
+  if(req.method==='GET'&&upgrade)return json(res,upgrade.update);
+  if(req.method==='POST'&&path==='/api/v1/agent-rollouts/'+rollout.id+'/apply'){
+   let raw='';for await(const chunk of req)raw+=chunk;rolloutActions.push(JSON.parse(raw));
+   rollout.status='succeeded';
+   for(const item of rollout.items)item.status=item.update.status='succeeded';
+   return json(res,rollout,202);
+  }
   const sshMatch=path.match(/^\/api\/v1\/assistant\/sessions\/([^/]+)\/ssh-commands\/([^/]+)(?:\/(apply|output))?$/);
   if(sshMatch){
-   const [,session,id,action]=sshMatch, record=sshCommands.get(session);
+   const [,session,id,action]=sshMatch;
+   const single=sshCommands.get(session);
+   const record=single?.id===id?single:sshBatches.get(session)?.commands.find(command=>command.id===id);
    if(!record||record.id!==id)return json(res,{error:'SSH command not found'},404);
    if(req.method==='GET'&&!action)return json(res,record);
    if(req.method==='GET'&&action==='output')return json(res,{id,stdout:'verified fixture output',stderr:'',truncated:false});
@@ -106,6 +141,7 @@ const server=createServer(async(req,res)=>{
    if(req.method==='POST'&&match[2]==='turns'){
     let raw='';for await(const chunk of req)raw+=chunk;const input=JSON.parse(raw);turns.push({session_id:session.id,...input});
     const turn=`turn-${++nextTurn}`;
+   const completed={};
     res.writeHead(200,{'content-type':'text/event-stream','cache-control':'no-cache'});
     writeEvent(session,turn,res,'user.message',{text:input.text,attachments:(input.attachments??[]).map(({kind,name,mime_type,pages})=>({kind,name,mime_type,pages}))});
     writeEvent(session,turn,res,'turn.started');
@@ -133,8 +169,31 @@ const server=createServer(async(req,res)=>{
       writeEvent(session,turn,res,'tool.call',{call_id,tool,input:{machine_id:record.machine_id,script_omitted:true}});
       writeEvent(session,turn,res,'tool.result',{call_id,tool,status:'success',value:{proposal:{id,session_id:session.id,status:record.status}}});
     }
+    if(input.text==='combined host approvals'){
+      const id='fixture-ssh-batch';
+      const commands=Array.from({length:2},(_,index)=>({
+        id:'fixture-batched-command-'+index,batch_id:id,session_id:session.id,machine_id:'fixture-batch-host-'+index,
+        machine_name:'SSH batch host '+(index+1),address:'ssh-'+index+'.example.test',port:22,
+        ssh_username:index===0?'root':'operator',run_as:index===0?'root':'login',credential_id:'batch-credential-'+index,
+        revision:'a'.repeat(64),status:'awaiting_approval',expires_at:new Date(Date.now()+300_000).toISOString(),
+        timeout_seconds:120,reason:'Verify batch sample '+index,script:'echo exact-script-'+index,exit_code:null,output_available:false,
+      }));
+      sshBatches.set(session.id,{id,session_id:session.id,commands,revision:'f'.repeat(64),status:'awaiting_approval'});
+      for(const command of commands){
+        const tool='propose_ssh_command', call_id=command.id;
+        writeEvent(session,turn,res,'tool.call',{call_id,tool,input:{machine_id:command.machine_id,script_omitted:true}});
+        writeEvent(session,turn,res,'tool.result',{call_id,tool,status:'success',value:{proposal:{id:command.id,session_id:session.id,status:command.status}}});
+      }
+      for(const item of rollout.items){
+        const tool='propose_agent_update',call_id=item.update_id;
+        writeEvent(session,turn,res,'tool.call',{call_id,tool,input:{machine_id:item.machine_id,action:'upgrade'}});
+        writeEvent(session,turn,res,'tool.result',{call_id,tool,status:'success',value:item.update});
+      }
+      completed.ssh_batch={id,command_ids:commands.map(command=>command.id)};
+      completed.agent_rollout={id:rollout.id,update_ids:rollout.items.map(item=>item.update_id)};
+    }
     writeEvent(session,turn,res,'assistant.message',{step:1,text:'## Final answer\n\nDone. `verified`'});
-    writeEvent(session,turn,res,'turn.completed');res.end();session.status='idle';return;
+    writeEvent(session,turn,res,'turn.completed',completed);res.end();session.status='idle';return;
    }
   }
   errors.push(`${req.method} ${path}`);return json(res,{error:'unexpected fixture request'},404);
@@ -401,11 +460,60 @@ try{
  await expect(commandOutput).toBeHidden();
  expect(turns.at(-1).text).toBe('ssh command');
  await screenshot('ssh-command.png');
+ await box.fill('combined host approvals');
+ await assistant.getByRole('button',{name:'发送',exact:true}).click();
+ const batchCard=assistant.getByRole('region',{name:'SSH 命令批次',exact:true});
+ await expect(batchCard).toHaveCount(1);
+ await expect(assistant.getByRole('button',{name:'审阅 SSH 命令',exact:true})).toHaveCount(0);
+ await batchCard.getByRole('button',{name:'审阅 SSH 批次'}).click();
+ const batchReview=page.getByRole('dialog',{name:'审阅 SSH 批次'});
+ await expect(batchReview).toBeVisible();
+ await expect.poll(async()=>(await batchReview.boundingBox())?.width??0).toBeGreaterThan(700);
+ await expect(batchReview).toContainText('echo exact-script-0');
+ await expect(batchReview).toContainText('echo exact-script-1');
+ await expect(batchReview).toContainText('以 root 执行');
+ await expect(batchReview).toContainText('以登录账户 operator 执行');
+ await expect(batchReview.getByRole('button',{name:'统一授权并执行'})).toBeDisabled();
+ expect(batchActions).toHaveLength(0);
+ await page.setViewportSize({width:390,height:844});
+ await expect.poll(async()=>(await batchReview.boundingBox())?.width??0).toBeGreaterThan(320);
+ const mobileReview=await batchReview.boundingBox();
+ expect(mobileReview.x).toBeGreaterThanOrEqual(0);
+ expect(mobileReview.x+mobileReview.width).toBeLessThanOrEqual(390);
+ await expect(batchReview.getByRole('checkbox')).toBeVisible();
+ await page.setViewportSize({width:1440,height:900});
+ await batchReview.getByRole('checkbox').check();
+ await batchReview.getByRole('button',{name:'统一授权并执行'}).hover();
+ await page.screenshot({path:resolve(output,'ssh-batch-review.png')});
+ await batchReview.getByRole('button',{name:'统一授权并执行'}).click();
+ await expect(batchCard.getByText('退出码 0',{exact:true})).toHaveCount(2);
+ expect(batchActions).toEqual([{confirm:true,expected_revision:'f'.repeat(64),request_id:expect.stringMatching(/^[a-f0-9-]{36}$/)}]);
+ await batchCard.getByRole('button',{name:'查看第 2 条命令的输出'}).click();
+ await expect(commandOutput).toContainText('verified fixture output');
+ await commandOutput.getByRole('button',{name:'关闭'}).click();
+ await expect(assistant.getByRole('button',{name:'确认升级',exact:true})).toHaveCount(0);
+ const agentReviewButton=assistant.getByRole('button',{name:'审阅升级批次',exact:true});
+ await expect(agentReviewButton).toHaveCount(1);
+ await agentReviewButton.click();
+ const agentBatch=page.getByRole('dialog',{name:'Agent 升级批次'});
+ await expect(agentBatch.locator('[data-rollout-host]')).toHaveCount(5);
+ await expect(agentBatch.getByRole('button',{name:'统一授权并升级'})).toBeDisabled();
+ expect(rolloutActions).toHaveLength(0);
+ await screenshot('agent-batch-review.png');
+ await agentBatch.getByRole('checkbox').check();
+ await agentBatch.getByRole('button',{name:'统一授权并升级'}).click();
+ await expect(agentBatch).toContainText('已处理 5 / 5 台');
+ expect(rolloutActions).toEqual([{confirm:true,expected_revision:'9'.repeat(64)}]);
+ await agentBatch.getByRole('button',{name:'关闭',exact:true}).click();
+ await page.reload();
+ await expect(batchCard.getByText('退出码 0',{exact:true})).toHaveCount(2);
+ await expect(agentReviewButton).toHaveCount(1);
  user.role='member';
  await page.reload();
  await expect(assistant.locator('.lm-assistant-answer').last()).toContainText('Final answer');
  await expect(assistant.getByRole('region',{name:'Agent 运行权限维护'})).toHaveCount(0);
  await expect(assistant.getByRole('region',{name:'SSH 命令',exact:true})).toHaveCount(0);
+ await expect(batchCard).toHaveCount(0);
  expect(runtimeActions).toHaveLength(3);
  if(errors.length)throw Error(JSON.stringify(errors));
  const result={passed:true,turn_order:turns.map(item=>item.text),cancel_count:cancels.length,composer_width:composer.width,mobile_composer_width:mobileBox.width,mobile_theme:await page.evaluate(()=>document.documentElement.dataset.theme),attachment_kinds:attached.map(item=>item.kind),runtime_actions:runtimeActions.map(item=>item.action),page_errors:errors};

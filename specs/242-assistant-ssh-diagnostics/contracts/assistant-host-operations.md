@@ -29,3 +29,10 @@
 在 `/api/v1/assistant/sessions/:id/ssh-commands/:commandId` 下，真实管理员会话可访问原计划，提交 `POST .../apply` 与 `confirm: true`、`expected_revision`、`request_id` 批准运行。中心保留申请时的精确主机、SSH 账户、凭据版本和脚本。重复申请同一次执行只读取原记录。用户通过 `POST .../cancel` 取消待审计划或中断连接。执行从审批请求独立，单主机互斥。脚本作为标准输入经 SSH 送达，退出成功/失败需有数值退出状态。
 
 使用 `GET .../output` 在 24 小时内读取输出。标准输出和标准错误分别有 16 KiB 采集限额，中心过滤常见密钥格式。响应禁止缓存。命令卡片可将用户编辑的输出片段填入原对话草稿。发送由用户控制。
+## 同一轮的批次审批
+
+- 完成轮次时，`turn.completed` 可含 `ssh_batch: { id, command_ids }` 和 `agent_rollout: { id, update_ids }`。这些字段由中心根据该轮保存的提案生成，日志和远端内容无法授权。
+- `GET /api/v1/assistant/sessions/:id/ssh-command-batches/:batchId` 返回批次状态、修订和原命令审阅视图。管理者可通过原命令接口读取输出。所有读写需要原会话所有者的有效管理员 Cookie。响应不缓存。
+- 批次 `POST .../apply` 需要与配置匹配的来源，以及 `{ confirm: true, expected_revision, request_id }`。整组通过校验后受理，重复同一请求返回同一记录。批次中的单命令不能单独应用或取消。批次 `POST .../cancel` 只取消尚未开始的命令。
+- 命令批次状态为 `awaiting_approval`、`running`、`succeeded`、`failed`、`unknown` 或 `cancelled`。命令失败、权限变化或未知时结束后续派发。重启后不会重放批次。
+- 中心创建升级批次时复用原升级 ID 和原生 `/api/v1/agent-rollouts/:rolloutId`。`group_agent_upgrades` 仅对用户指明的原计划生成批次。助手创建的批次通过带来源校验的真实管理员 Cookie 提交 `{confirm: true, expected_revision}`。已审批的连续批次校验原审核时刻、当前主机现场及逐机的快照。恢复需要重新明确审阅批次。单项仍可核对原结果。

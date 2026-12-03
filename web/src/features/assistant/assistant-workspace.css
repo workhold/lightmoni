@@ -122,6 +122,10 @@
 .lm-assistant-session-select { flex: none; margin-inline: 8px 0; }
 
 .lm-assistant-native-preview { max-height: 48vh; overflow: auto; margin-block: 8px 16px; }
+.lm-assistant-ssh-batch { margin-block: 8px; padding-inline-start: 24px; }
+.lm-assistant-ssh-batch > li { padding-block: 4px; overflow-wrap: anywhere; }
+.lm-assistant-ssh-batch-review { max-height: 52vh; overflow: auto; padding-inline-end: 8px; }
+.lm-assistant-ssh-batch-review .lm-assistant-native-preview { max-height: none; }
 
 .lm-assistant-history-list {
   flex: 1;

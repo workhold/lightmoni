@@ -412,6 +412,21 @@ export function registerAssistant(
       commandSession(ctx, true);
       ctx.json(sshCommands.cancel(ctx.user, ctx.params.id, ctx.params.commandId));
     }, "cannot cancel SSH command"));
+    const batchRoute = route + "/sessions/:id/ssh-command-batches/:batchId";
+    deps.router.get(batchRoute, safe(ctx => {
+      commandSession(ctx);
+      ctx.json(sshCommands.reviewBatch(ctx.user, ctx.params.id, ctx.params.batchId));
+    }, "cannot read SSH command batch"));
+    deps.router.post(batchRoute + "/apply", safe(async ctx => {
+      const input = await body(ctx, ["confirm", "expected_revision", "request_id"], 1024);
+      commandSession(ctx, true);
+      ctx.json(sshCommands.applyBatch(ctx.user, ctx.params.id, ctx.params.batchId, input), 202);
+    }, "cannot approve SSH command batch"));
+    deps.router.post(batchRoute + "/cancel", safe(async ctx => {
+      await body(ctx, [], 1024);
+      commandSession(ctx, true);
+      ctx.json(sshCommands.cancelBatch(ctx.user, ctx.params.id, ctx.params.batchId));
+    }, "cannot cancel SSH command batch"));
   }
   deps.router.get(route + "/task-proposals/:id", safe((ctx) => {
     admin(ctx);
@@ -638,7 +653,7 @@ export function registerAssistant(
         if ((event.data.tool === SSH_COMMAND_PROPOSAL_TOOL || event.data.tool === "get_ssh_command") && sshCommands
           && ctx.user.role === "admin" && typeof proposalID === "string") {
           const command = sshCommands.get(ctx.user, session.id, proposalID);
-          return command.status === "awaiting_approval" && Date.parse(command.expires_at) > deps.now().getTime();
+          return (command.batch_status ?? command.status) === "awaiting_approval" && Date.parse(command.expires_at) > deps.now().getTime();
         }
         if (event.data.tool === "propose_alert_change" && alertProposals && typeof value.proposal?.id === "string") {
           const proposal = alertProposals.get(ctx.user, value.proposal.id);
@@ -648,14 +663,17 @@ export function registerAssistant(
           return codeTasks.get(value.id, ctx.user)?.status === "awaiting_approval";
         if (event.data.tool === "propose_agent_install" && options.machines && typeof proposalID === "string")
           return options.machines.assistantDeployment(proposalID).status === "awaiting_approval";
-        if (event.data.tool === "propose_agent_update" && options.machines?.agentUpdates && typeof value.id === "string" && typeof value.machine_id === "string")
-          return options.machines.agentUpdates.assistantGet(value.machine_id, value.id).status === "awaiting_approval";
+        if (event.data.tool === "propose_agent_update" && options.machines?.agentUpdates && typeof value.id === "string" && typeof value.machine_id === "string") {
+          const updates = options.machines.agentUpdates;
+          const update = updates.assistantGet(value.machine_id, value.id);
+          return (update.rollout_id ? updates.assistantGetRollout(update.rollout_id).status : update.status) === "awaiting_approval";
+        }
         if (event.data.tool === "get_agent_runtime_maintenance" && options.machines && ctx.user.role === "admin" &&
             typeof value.maintenance?.id === "string" && typeof value.maintenance?.machine_id === "string") {
           const { maintenance } = options.machines.assistantRuntimeMaintenance(value.maintenance.machine_id, ctx.user.id, value.maintenance.id);
           return maintenance?.status === "awaiting_approval" || maintenance?.status === "unknown";
         }
-        if (event.data.tool === "propose_agent_rollout" && options.machines?.agentUpdates?.assistantGetRollout && typeof proposalID === 'string')
+        if (["propose_agent_rollout", "group_agent_upgrades"].includes(event.data.tool) && options.machines?.agentUpdates?.assistantGetRollout && typeof proposalID === 'string')
           return options.machines.agentUpdates.assistantGetRollout(proposalID).status === 'awaiting_approval';
         if (event.data.tool === "propose_service_deployment" && options.deployments && typeof proposalID === "string")
           return options.deployments.assistantDeployment(proposalID).status === "awaiting_approval";
@@ -1232,6 +1250,9 @@ export function registerAssistant(
           turn,
           billing,
         );
+        const sshDrafts: string[] = [];
+        const agentUpgrades: {machine_id: string; update_id: string}[] = [];
+        let requestedRollout = false;
         const emit = (type: string, data: Record<string, any>): void => {
           resetIdle();
           lastFlow = performance.now();
@@ -1375,7 +1396,15 @@ export function registerAssistant(
                   validateCodeTaskInput(scoped);
                   return await tool.execute(scoped, signal, ctx.user, { session_id: value.id });
                 }
-                return await tool.execute(args, signal, ctx.user, { session_id: value.id });
+                if (tool.name === "propose_agent_update" && args?.action === "upgrade" && requestedRollout)
+                  throw new AssistantError(409, "Resolve the existing rollout or its reported blocker before proposing another upgrade.");
+                if (tool.name === "propose_agent_rollout" || tool.name === "group_agent_upgrades") requestedRollout = true;
+                const result = await tool.execute(args, signal, ctx.user, { session_id: value.id });
+                if (tool.name === SSH_COMMAND_PROPOSAL_TOOL && typeof result?.proposal?.id === "string")
+                  sshDrafts.push(result.proposal.id);
+                if (tool.name === "propose_agent_update" && result?.action === "upgrade" && typeof result.id === "string" && typeof result.machine_id === "string")
+                  agentUpgrades.push({machine_id: result.machine_id, update_id: result.id});
+                return result;
               } finally { clearInterval(toolWatchdog); }
             },
             async (frame) => {
@@ -1453,7 +1482,24 @@ export function registerAssistant(
               error: description,
             });
           } catch {}
-        } else emit("turn.completed", {});
+        } else {
+          const batches: Record<string, unknown> = {};
+          if (sshDrafts.length > 1 && sshCommands) {
+            try { batches.ssh_batch = sshCommands.createBatch(ctx.user, value.id, sshDrafts); }
+            catch {
+              deps.logger.warn("Could not group assistant SSH command proposals");
+              batches.ssh_batch_error = true;
+            }
+          }
+          if (agentUpgrades.length > 1 && options.machines?.agentUpdates) {
+            try { batches.agent_rollout = options.machines.agentUpdates.assistantGroupUpgrades(agentUpgrades, ctx.user.id); }
+            catch {
+              deps.logger.warn("Could not group assistant Agent upgrade proposals");
+              batches.agent_rollout_error = true;
+            }
+          }
+          emit("turn.completed", batches);
+        }
         if (!ctx.res.writableEnded) ctx.res.end();
       } finally {
         if (heartbeat) clearInterval(heartbeat);

@@ -20,7 +20,7 @@ const toolKinds: Record<string, Kind> = {
   propose_service_deployment: 'service', get_service_deployment: 'service',
   propose_operations_action: 'operation', get_operations_run: 'operation',
   propose_task_action: 'task', get_task_proposal: 'task',
-  propose_agent_rollout: 'rollout', get_agent_rollout: 'rollout',
+  propose_agent_rollout: 'rollout', group_agent_upgrades: 'rollout', get_agent_rollout: 'rollout',
   get_agent_runtime_maintenance: 'agent-runtime',
 };
 

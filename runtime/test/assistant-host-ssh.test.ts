@@ -361,3 +361,80 @@ test("SSH command holds the host lane, rejects stale approval and distinguishes 
   assert.equal((await f.request("GET", `/machines/${host.id}/busy`)).busy, false);
   assert.equal(ssh.commands.length, 3);
 });
+
+test("one SSH batch approval freezes ordered scripts and stops at the first unsuccessful receipt", async t => {
+  const executed: string[] = [];
+  const target = await passwordSSHServer(t, {exec: (_command, stream) => {
+    let script = "";
+    stream.on("data", (part: Buffer) => { script += part.toString(); });
+    stream.on("end", () => {
+      executed.push(script);
+      const result = spawnSync("/bin/sh", ["-s"], {input: script, encoding: "utf8", timeout: 1000});
+      stream.write(result.stdout);
+      if (script !== "printf no-exit\n") stream.exit(result.status ?? 255);
+      stream.end();
+    });
+  }});
+  let drafts: Record<string, unknown>[] = [];
+  const f = await fixture(t, async (_input, _signal, tool, emit) => {
+    for (const [index, input] of drafts.entries()) {
+      const name = "propose_ssh_command", call_id = "command-" + index;
+      await emit({type:"event",name:"tool.call",data:{call_id,tool:name,input}});
+      const value = await tool!(name,input);
+      await emit({type:"event",name:"tool.result",data:{call_id,tool:name,status:"success",value}});
+    }
+  });
+  const host = await f.registerHost(target), conversation = await commandSession(f);
+  f.db.run("UPDATE managed_machines SET host_key_fingerprint=? WHERE id=?", target.pin, host.id);
+  const scripts = ["printf '%s' batch-proof-first\n", "printf '%s' batch-proof-second\n"];
+  const draftBatch = async (commands: string[]) => {
+    drafts = commands.map((script,index) => ({machine_id:host.id,script,reason:"Fixture step " + index}));
+    const stream = await conversation.turn("review these commands together");
+    assert.doesNotMatch(stream, /batch-proof/);
+    const history = await f.request("GET", conversation.base);
+    const batch = history.events.findLast((event: any) => event.type === "turn.completed").data.ssh_batch;
+    const path = conversation.base + "/ssh-command-batches/" + batch.id;
+    const review = await f.request("GET", path);
+    assert.deepEqual(review.commands.map((command: any) => command.id), batch.command_ids);
+    assert.deepEqual(review.commands.map((command: any) => command.script), commands);
+    assert.equal(review.status, "awaiting_approval");
+    return {path, review, payload:{confirm:true,expected_revision:review.revision,request_id:"batch-review"}};
+  };
+  const stale = await draftBatch(scripts);
+  await f.request("PUT", "/connection-credentials/" + host.libraryID, {name:"Rotated fixture",secret:target.password,retention:"permanent"});
+  assert.equal((await f.response("POST", stale.path+"/apply", stale.payload)).status, 409);
+  assert.deepEqual(executed, []);
+  await f.request("POST", stale.path+"/cancel", {});
+
+  const batch = await draftBatch(scripts);
+  const first = batch.review.commands[0], commandPath = conversation.base + "/ssh-commands/" + first.id;
+  assert.equal((await f.response("POST", commandPath+"/apply", {...batch.payload,expected_revision:first.revision})).status, 409);
+  assert.equal((await f.response("POST", commandPath+"/cancel", {})).status, 409);
+  assert.equal((await f.response("GET", batch.path, undefined, {cookie:"lm_session=other"})).status, 404);
+  assert.equal((await f.response("POST", batch.path+"/apply", batch.payload, {origin:"https://untrusted.example.test"})).status, 403);
+  assert.equal((await f.response("POST", batch.path+"/apply", {...batch.payload,expected_revision:"old"})).status, 409);
+  assert.deepEqual(executed, []);
+  assert.equal((await f.response("POST", batch.path+"/apply", batch.payload)).status, 202);
+  const done = await commandDone(f, batch.path);
+  assert.equal(done.status,"succeeded");
+  assert.deepEqual(done.commands.map((command: any) => command.exit_code), [0,0]);
+  assert.equal((await f.request("GET", commandPath+"/output")).stdout, "batch-proof-first");
+  assert.equal((await f.response("POST", batch.path+"/apply",batch.payload)).status, 202);
+  assert.deepEqual(executed,scripts);
+
+  const failing = await draftBatch(["exit 19\n",scripts[1]]);
+  await f.request("POST", failing.path+"/apply", failing.payload);
+  const stopped = await commandDone(f, failing.path);
+  assert.equal(stopped.status,"failed");
+  assert.equal(stopped.commands[0].exit_code,19);
+  assert.equal(stopped.commands[1].code,"ssh_batch_not_started");
+  assert.deepEqual(executed,[...scripts,"exit 19\n"]);
+
+  const disconnected = await draftBatch(["printf no-exit\n",scripts[1]]);
+  await f.request("POST", disconnected.path+"/apply", disconnected.payload);
+  const unknown = await commandDone(f, disconnected.path);
+  assert.equal(unknown.status,"unknown");
+  assert.equal(unknown.commands[0].status,"unknown");
+  assert.equal(unknown.commands[1].code,"ssh_batch_not_started");
+  assert.deepEqual(executed,[...scripts,"exit 19\n","printf no-exit\n"]);
+});
