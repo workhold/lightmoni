@@ -10,9 +10,28 @@ const actor = (user?: { id: string; role: string }) => {
   if (!user?.id) throw new AssistantError(401, "login required");
   return user;
 };
+export function isAlertProposalTool(name: unknown) {
+  return name === "propose_alert_change" || name === "propose_service_silence";
+}
+
+export function serviceSilenceTool(propose: Tool): Tool {
+  const fields = ["service", "from", "until", "timezone", "reason"];
+  return {
+    name: "propose_service_silence", effect: "draft",
+    description: "Prepare one scheduled service alert silence. Use the exact service name, RFC3339 from and until with UTC offsets, and the IANA timezone. Review and approval are in this conversation.",
+    schema: schema(Object.fromEntries(fields.map(field => [field, { type: "string", minLength: 1, maxLength: field === "reason" ? 1000 : 128 }])), fields),
+    execute: async (input, signal, user, scope) => {
+      const { service, from, until, timezone, reason } = object(input, fields, fields);
+      if (fields.some(field => typeof input[field] !== "string" || !input[field].trim()))
+        throw new AssistantError(400, "Provide the service, exact time window, timezone and reason.");
+      return propose.execute({ operation: "silence.create", reason, silence: { scope: "service", service, from, until, timezone, reason } }, signal, user, scope);
+    },
+  };
+}
+
 export function alertTools(capabilities: AlertCapabilities, proposals: AlertProposalService): Tool[] {
   const reads = new AlertReadService(capabilities, proposals);
-  return [
+  const tools: Tool[] = [
     {
       name: "list_alert_rules", effect: "read",
       description: "List real LightMoni alert rules with stable IDs and revisions. Optional search matches names; read a rule before proposing a change. Results are paginated, never assume the first page is complete.",
@@ -66,4 +85,5 @@ export function alertTools(capabilities: AlertCapabilities, proposals: AlertProp
       execute: async (input, signal, user, scope) => ({ proposal: await proposals.create(actor(user), scope?.session_id ?? "", input, signal) }),
     },
   ];
+  return [...tools, serviceSilenceTool(tools.at(-1)!)];
 }

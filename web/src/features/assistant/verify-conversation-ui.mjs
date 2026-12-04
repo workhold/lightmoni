@@ -18,6 +18,7 @@ const turns=[];const cancels=[];const active=new Map();active.set('partial',{});
 const runtimeActions=[];
 const sshCommands=new Map(), sshActions=[];
 const sshBatches=new Map(), batchActions=[], rolloutActions=[];
+const platformPlans=new Map(), platformActions=[], artifactUploads=[];
 const rollout={id:'fixture-upgrade-rollout',status:'awaiting_approval',created_at:now,review_revision:'9'.repeat(64),
  items:Array.from({length:5},(_,index)=>{
   const machine_id='fixture-upgrade-host-'+index, machine_name='Upgrade host '+(index+1), update_id='fixture-upgrade-'+index;
@@ -52,6 +53,25 @@ const server=createServer(async(req,res)=>{
   if(req.method==='GET'&&path==='/api/v1/auth/providers')return json(res,[]);
   if(req.method==='GET'&&path==='/api/v1/auth/me')return json(res,user);
   if(req.method==='GET'&&path==='/api/v1/catalog/tables')return json(res,[]);
+  const platform=path.match(/^\/api\/v1\/assistant\/sessions\/([^/]+)\/platform-plans\/([^/]+)(?:\/(apply))?$/);
+  if(platform){
+   const [,session,id,action]=platform,record=platformPlans.get(session);
+   if(record?.id!==id)return json(res,{error:'Platform changes not found'},404);
+   if(req.method==='GET'&&!action)return json(res,record);
+   if(req.method==='POST'&&action==='apply'){
+    let raw='';for await(const chunk of req)raw+=chunk;platformActions.push(JSON.parse(raw));
+    record.status='succeeded';
+    record.items[0].receipt={id:'fixture-board',status:'applied',review_url:'/dashboards/fixture-board'};
+    record.items[1].receipt={id:'fixture-release',reference:'fixture-service',status:'applied',code:'pending_artifact'};
+    return json(res,record,202);
+   }
+  }
+  if(req.method==='PUT'&&path==='/api/v1/services/fixture-service/releases/fixture-release/artifact'){
+   const chunks=[];for await(const chunk of req)chunks.push(chunk);
+   artifactUploads.push({size:Buffer.concat(chunks).length,digest:req.headers['x-artifact-sha256']});
+   for(const record of platformPlans.values())record.items[1].receipt.code='ready';
+   return json(res,{status:'ready'});
+  }
   const batchMatch=path.match(/^\/api\/v1\/assistant\/sessions\/([^/]+)\/ssh-command-batches\/([^/]+)(?:\/(apply))?$/);
   if(batchMatch){
    const [,session,id,action]=batchMatch, record=sshBatches.get(session);
@@ -149,6 +169,17 @@ const server=createServer(async(req,res)=>{
     if(input.text==='ssh test'){
       writeEvent(session,turn,res,'tool.call',{call_id:'ssh-call',tool:'check_managed_machine_ssh',input:{machine_id:'fixture-host'}});
       writeEvent(session,turn,res,'tool.result',{call_id:'ssh-call',tool:'check_managed_machine_ssh',status:'success',value:{connected:true,ready:true}});
+    }
+    if(input.text==='platform batch approval'){
+      const id='fixture-platform-plan',tool='propose_platform_changes',call_id='platform-call';
+      const record={id,session_id:session.id,status:'awaiting_approval',revision:'b'.repeat(64),
+       expires_at:new Date(Date.now()+300_000).toISOString(),reason:'Review the two requested configuration changes',items:[
+        {action:'dashboard.update',target:'dashboard:fixture-board',current:{id:'fixture-board',title:'Original board',revision:3},change:{patch:{title:'Reviewed board'}}},
+        {action:'service.release.create',target:'release:fixture-service:2.0.0',current:{name:'Fixture service'},change:{version:'2.0.0',source_ref:'fixture-build'}},
+      ]};
+      platformPlans.set(session.id,record);
+      writeEvent(session,turn,res,'tool.call',{call_id,tool,input:{changes:record.items.map(({action})=>({action}))}});
+      writeEvent(session,turn,res,'tool.result',{call_id,tool,status:'success',value:{proposal:{id,session_id:session.id,status:record.status}}});
     }
     if(input.text==='runtime maintenance'){
       for(const [id,record] of runtimePlans){
@@ -508,14 +539,36 @@ try{
  await page.reload();
  await expect(batchCard.getByText('退出码 0',{exact:true})).toHaveCount(2);
  await expect(agentReviewButton).toHaveCount(1);
+ await box.fill('platform batch approval');
+ await assistant.getByRole('button',{name:'发送',exact:true}).click();
+ const platformCard=assistant.getByRole('region',{name:'平台变更批次',exact:true});
+ await platformCard.getByRole('button',{name:'审阅批次',exact:true}).click();
+ const platformReview=page.getByRole('dialog',{name:'平台变更批次',exact:true});
+ await expect(platformReview).toContainText('Original board');
+ await expect(platformReview).toContainText('Reviewed board');
+ await expect(platformReview).toContainText('fixture-build');
+ await expect(platformReview.getByRole('button',{name:'统一授权并执行'})).toBeDisabled();
+ expect(platformActions).toHaveLength(0);
+ await page.setViewportSize({width:390,height:844});
+ await expect.poll(async()=>{const rect=await platformReview.boundingBox();return !!rect&&rect.x>=0&&rect.x+rect.width<=390;}).toBe(true);
+ await platformReview.getByRole('checkbox').check();
+ await platformReview.getByRole('button',{name:'统一授权并执行'}).click();
+ await expect(platformCard.getByText('已应用',{exact:true})).toHaveCount(2);
+ expect(platformActions).toEqual([{confirm:true,expected_revision:'b'.repeat(64),request_id:expect.stringMatching(/^[a-f0-9-]{36}$/)}]);
+ await platformCard.locator('input[type=file]').setInputFiles({name:'fixture.tar.gz',mimeType:'application/gzip',buffer:Buffer.from('fixture')});
+ await expect(platformCard.getByText('制品已就绪',{exact:true})).toBeVisible();
+ expect(artifactUploads).toEqual([{size:7,digest:expect.stringMatching(/^[a-f0-9]{64}$/)}]);
+ await page.reload();
+ await expect(platformCard.getByText('制品已就绪',{exact:true})).toBeVisible();
  user.role='member';
  await page.reload();
  await expect(assistant.locator('.lm-assistant-answer').last()).toContainText('Final answer');
  await expect(assistant.getByRole('region',{name:'Agent 运行权限维护'})).toHaveCount(0);
  await expect(assistant.getByRole('region',{name:'SSH 命令',exact:true})).toHaveCount(0);
  await expect(batchCard).toHaveCount(0);
+ await expect(platformCard).toHaveCount(0);
  expect(runtimeActions).toHaveLength(3);
  if(errors.length)throw Error(JSON.stringify(errors));
- const result={passed:true,turn_order:turns.map(item=>item.text),cancel_count:cancels.length,composer_width:composer.width,mobile_composer_width:mobileBox.width,mobile_theme:await page.evaluate(()=>document.documentElement.dataset.theme),attachment_kinds:attached.map(item=>item.kind),runtime_actions:runtimeActions.map(item=>item.action),page_errors:errors};
+ const result={passed:true,turn_order:turns.map(item=>item.text),cancel_count:cancels.length,composer_width:composer.width,mobile_composer_width:mobileBox.width,mobile_theme:await page.evaluate(()=>document.documentElement.dataset.theme),attachment_kinds:attached.map(item=>item.kind),runtime_actions:runtimeActions.map(item=>item.action),platform_approvals:platformActions.length,artifact_uploads:artifactUploads.length,page_errors:errors};
  await writeFile(resolve(output,'browser.json'),JSON.stringify(result,null,2)+'\n');console.log(JSON.stringify(result));
 }finally{await context.close();await browser.close();server.closeAllConnections();await new Promise(resolve=>server.close(resolve));}

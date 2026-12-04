@@ -335,7 +335,7 @@ export function registerMachineFiles(deps: Dependencies, machines: MachineTermin
     if(sessionID)return sessionWork(sessionFor(ctx,sessionID,credential),operation,work,path,ctx);
     if (connections.size >= 20) fail(429,'file_connections_limit');
     const client = options.createClient?.()??new Client();
-    const lease = machines.acquireTerminal(ctx.params.id,credential,()=>client.destroy());
+    const lease = machines.acquireTerminal(ctx.params.id,credential,()=>client.destroy(),"file-session");
     connections.add(client);
     let result = 'failed', mismatch=false, remote:RemoteFiles|undefined;
     const check=()=>{human(ctx);ctx.signal.throwIfAborted();if(!lease.valid())fail(409,'file_credential_changed');};
@@ -411,7 +411,7 @@ export function registerMachineFiles(deps: Dependencies, machines: MachineTermin
     }
     if(connections.size>=20)fail(429,'file_connections_limit');
     let session:FileSession|undefined;
-    const lease=machines.acquireTerminal(ctx.params.id,input.credential_id,()=>{if(session)closeSession(session,'changed');});
+    const lease=machines.acquireTerminal(ctx.params.id,input.credential_id,()=>{if(session)closeSession(session,'changed');},"file-session");
     let client:Client;
     try{client=options.createClient?.()??new Client();}catch(error){lease.release();throw error;}
     const createdAt=Date.now();

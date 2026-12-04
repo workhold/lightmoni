@@ -87,41 +87,60 @@ export function registerMachineDocker(deps:Dependencies,access:Access) {
   }catch(error){update(r.id,failureFor(error));}
   finally{access.busy.delete(r.machine_id);workers.delete(r.id);}})();workers.set(r.id,work);
  };
- const path='/api/v1/machines/:id';
- router.get(path+'/docker-environment',access.safe(ctx=>{deps.auth.requireAdmin(ctx);const machine=access.get(ctx.params.id);ctx.json({machine,installation:view(db.get<any>('SELECT * FROM machine_docker_installations WHERE machine_id=? ORDER BY created_at DESC,rowid DESC LIMIT 1',machine.id))});}));
- router.post(path+'/docker-installations',access.safe(async ctx=>{
-  human(ctx);const body=await ctx.body<any>();
-  if(!body||Array.isArray(body)||Object.keys(body).some(k=>!['confirmed','request_id','credential_id'].includes(k))||body.confirmed!==true||typeof body.request_id!=='string'||!/^[a-zA-Z0-9-]{16,64}$/.test(body.request_id)||body.credential_id!==undefined&&typeof body.credential_id!=='string')fail(400,'invalid_docker_installation');
+ const latest = (machineID: string) => view(db.get<any>(
+  "SELECT * FROM machine_docker_installations WHERE machine_id=? ORDER BY created_at DESC,rowid DESC LIMIT 1", machineID,
+ ));
+ const get = (machineID: string, operationID: string) => view(row(machineID, operationID))!;
+ const dispatch = (machineID: string, actorID: string, requestID: string, credentialID?: string) => {
   const result=db.transaction(()=>{
-   // Re-read the session and actor after the asynchronous body, in the same
-   // write transaction that acquires the durable host installation fence.
-   human(ctx);
-   const machine=access.get(ctx.params.id),old=db.get<any>('SELECT * FROM machine_docker_installations WHERE machine_id=? AND request_id=?',machine.id,body.request_id);
-   if(old){if(body.credential_id&&body.credential_id!==old.credential_id)fail(409,'docker_install_request_conflict');return {record:old,created:false};}
+   if (!db.get("SELECT id FROM users WHERE id=? AND role='admin' AND active=1", actorID)) fail(403, 'human_admin_session_required');
+   const machine=access.get(machineID),old=db.get<any>('SELECT * FROM machine_docker_installations WHERE machine_id=? AND request_id=?',machine.id,requestID);
+   if(old){if(credentialID&&credentialID!==old.credential_id)fail(409,'docker_install_request_conflict');return {record:old,created:false};}
    access.idle(machine.id);assertNoDockerInstallation(db,machine.id,machine.agent_id);
    assertNoPrivilegedExecution(db,machine.id,machine.agent_id);
    assertNoPendingAgentUpdate(db,machine.agent_id,machine.id);assertNoPendingMachineInstallation(db,machine.id,machine.agent_id);
    if(!machine.capabilities.update_agent.available&&machine.capabilities.update_agent.reason!=='agent_not_linked')fail(409,'docker_install_host_unavailable');
    if(hasActiveTaskRuns(db,machine.agent_id,machine.id))fail(409,'docker_install_host_busy');
    if(db.get("SELECT name FROM sqlite_master WHERE type='table' AND name='agent_jobs'")&&machine.agent_id&&db.get(`SELECT id FROM agent_jobs WHERE agent_id=? AND ${blockingAgentJobSQL(db)} LIMIT 1`,machine.agent_id))fail(409,'docker_install_host_busy');
-   const selected=access.credential(machine.id,body.credential_id),{credential}=selected,op=id();
-   db.run('INSERT INTO machine_docker_installations(id,machine_id,agent_id,request_id,credential_id,state,phase,code,created_by,created_at,updated_at,ssh_account_json,credential_revision,target_revision) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)',op,machine.id,machine.agent_id,body.request_id,credential.id,'running','connecting','',ctx.user.id,now(),now(),JSON.stringify(sshAccountSnapshot(selected.machine)),sshCredentialRevision(credential),access.revision(machine));
+   const selected=access.credential(machine.id,credentialID),{credential}=selected,op=id();
+   db.run('INSERT INTO machine_docker_installations(id,machine_id,agent_id,request_id,credential_id,state,phase,code,created_by,created_at,updated_at,ssh_account_json,credential_revision,target_revision) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)',op,machine.id,machine.agent_id,requestID,credential.id,'running','connecting','',actorID,now(),now(),JSON.stringify(sshAccountSnapshot(selected.machine)),sshCredentialRevision(credential),access.revision(machine));
    return {record:row(machine.id,op),created:true};
   });
-  if(result.created)launch(result.record);ctx.json(view(result.record),result.created?202:200);
+  if(result.created)launch(result.record);
+  return { installation: view(result.record)!, created: result.created };
+ };
+ const verify = async (machineID: string, operationID: string, credentialID?: string) => {
+  const r = row(machineID, operationID);
+  if (workers.has(r.id)) return view(r)!;
+  access.credential(r.machine_id, credentialID ?? r.credential_id);
+  if(access.busy.has(r.machine_id))fail(409,'docker_install_host_busy');holdBusy(access.busy,r.machine_id,"docker",deps.now().getTime());
+  try {
+   const machine = access.get(r.machine_id);
+   if (machine.agent_id !== r.agent_id || access.revision(machine) !== r.target_revision)
+    update(r.id, { state: 'failed', phase: 'unknown', code: 'docker_install_target_changed' });
+   else await read(r, false, credentialID);
+  } catch (error) {
+   update(r.id, failureFor(error));
+  } finally {
+   access.busy.delete(r.machine_id);
+  }
+  return get(machineID, operationID);
+ };
+ const path='/api/v1/machines/:id';
+ router.get(path+'/docker-environment',access.safe(ctx=>{
+  deps.auth.requireAdmin(ctx);const machine=access.get(ctx.params.id);ctx.json({machine,installation:latest(machine.id)});
+ }));
+ router.post(path+'/docker-installations',access.safe(async ctx=>{
+  human(ctx);const body=await ctx.body<any>();
+  if(!body||Array.isArray(body)||Object.keys(body).some(k=>!['confirmed','request_id','credential_id'].includes(k))||body.confirmed!==true||typeof body.request_id!=='string'||!/^[a-zA-Z0-9-]{16,64}$/.test(body.request_id)||body.credential_id!==undefined&&typeof body.credential_id!=='string')fail(400,'invalid_docker_installation');
+  human(ctx);
+  const result=dispatch(ctx.params.id,ctx.user.id,body.request_id,body.credential_id);
+  ctx.json(result.installation,result.created?202:200);
  }));
  router.post(path+'/docker-installations/:operationID/verify',access.safe(async ctx=>{
-  deps.auth.requireAdmin(ctx);const r=row(ctx.params.id,ctx.params.operationID);
-  if(workers.has(r.id)){ctx.json(view(r));return;}
-  // Recovery is strictly read-only and may replace an expired credential.
+  deps.auth.requireAdmin(ctx);
   const body=await ctx.body<any>();if(!body||Array.isArray(body)||Object.keys(body).some(k=>k!=='credential_id')||body.credential_id!==undefined&&typeof body.credential_id!=='string')fail(400,'invalid_docker_verification');
-  const verificationCredentialID=body.credential_id??r.credential_id;access.credential(r.machine_id,verificationCredentialID);
-  if(access.busy.has(r.machine_id))fail(409,'docker_install_host_busy');holdBusy(access.busy,r.machine_id,"docker",deps.now().getTime());
-  const machine=access.get(r.machine_id);
-  if(machine.agent_id!==r.agent_id||access.revision(machine)!==r.target_revision)update(r.id,{state:'failed',phase:'unknown',code:'docker_install_target_changed'});
-  else try{await read(r,false,body.credential_id);}catch(error){update(r.id,failureFor(error));}finally{access.busy.delete(r.machine_id);}
-  const latest=row(r.machine_id,r.id);
-  ctx.json(view(latest));
+  ctx.json(await verify(ctx.params.id,ctx.params.operationID,body.credential_id));
  }));
- return {async close(){controller.abort();await Promise.allSettled([...workers.values()]);}};
+ return { latest, get, dispatch, verify, async close(){controller.abort();await Promise.allSettled([...workers.values()]);} };
 }

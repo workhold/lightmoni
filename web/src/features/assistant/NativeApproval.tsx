@@ -8,7 +8,7 @@ import {reusableMachineCredential, sshAccountPath, type SSHAccount, type SSHCred
 import MachineAgentRolloutDialog from '../../app/MachineAgentRolloutDialog';
 import AgentUpdateProgress from './AgentUpdateProgress';
 
-type Kind = 'install' | 'service' | 'operation' | 'task' | 'rollout' | 'agent-runtime';
+type Kind = 'install' | 'uninstall' | 'service' | 'operation' | 'task' | 'rollout' | 'agent-runtime';
 type Ref = {kind: Kind; id: string; machineID?: string; agentID?: string};
 type NativeRecord = Record<string, any>;
 const asRecord = (value: unknown): NativeRecord | undefined =>
@@ -17,6 +17,7 @@ const nativeID = (value: unknown) => typeof value === 'string' && /^[A-Za-z0-9_-
 
 const toolKinds: Record<string, Kind> = {
   propose_agent_install: 'install', get_agent_installation: 'install',
+  propose_agent_uninstall: 'uninstall', get_agent_uninstall: 'uninstall',
   propose_service_deployment: 'service', get_service_deployment: 'service',
   propose_operations_action: 'operation', get_operations_run: 'operation',
   propose_task_action: 'task', get_task_proposal: 'task',
@@ -35,7 +36,7 @@ export function nativeApprovalRef(tool: string, value: unknown): Ref | undefined
   }
   const record = asRecord(root.run ?? root.proposal ?? root.deployment ?? root.installation ?? root.rollout) ?? root;
   const id = nativeID(record.id), machineID = nativeID(record.machine_id);
-  if (!id || (kind === 'install' && !machineID)) return undefined;
+  if (!id || (['install','uninstall'].includes(kind) && !machineID)) return undefined;
   return {kind, id, machineID};
 }
 
@@ -43,6 +44,7 @@ export function nativeApprovalPath({kind, id, machineID}: Ref) {
   const record = encodeURIComponent(id);
   return {
     install: `/machines/${encodeURIComponent(machineID ?? '')}/deployments/${record}`,
+    uninstall: `/machines/${encodeURIComponent(machineID ?? '')}/uninstallations/${record}`,
     service: `/deployments/${record}`,
     operation: `/operations/runs/${record}`,
     task: `/assistant/task-proposals/${record}`,
@@ -55,6 +57,7 @@ const active = new Set(['queued','running','leased','accepted','agent_ready','st
 const statusOf = (r?: NativeRecord) => String(r?.status ?? r?.state ?? '');
 const titles = (t: Translator): Record<Kind, string> => ({
   install: t('安装 Agent', 'Install Agent'), service: t('业务部署', 'Service deployment'),
+  uninstall: t('卸载 Agent', 'Uninstall Agent'),
   operation: t('运维操作', 'Operations action'), task: t('任务提案', 'Task proposal'), rollout: t('Agent 升级批次', 'Agent upgrade rollout'),
   'agent-runtime': t('Agent 运行权限维护', 'Agent runtime permission maintenance'),
 });
@@ -74,7 +77,7 @@ function preview(kind: Kind, value: NativeRecord) {
 
 function validate(ref: Ref, value: unknown) {
   const record = asRecord(ref.kind === 'operation' ? asRecord(value)?.run : value);
-  if (!record || record.id !== ref.id || !statusOf(record) || ref.kind === 'install' && record.machine_id !== ref.machineID)
+  if (!record || record.id !== ref.id || !statusOf(record) || ['install','uninstall'].includes(ref.kind) && record.machine_id !== ref.machineID)
     throw Error('native review record mismatch');
   if (ref.kind === 'agent-runtime' && !runtimePlanMatches(record as AgentRuntimePlan, {id: ref.machineID!, agent_id: ref.agentID}))
     throw Error('runtime maintenance record mismatch');
@@ -125,15 +128,16 @@ export default function NativeApproval({reference, canApprove}: {reference: Ref;
 
   const current=record?.id===id?record:undefined, status=statusOf(current);
   const runtime = kind === 'agent-runtime';
+  const uninstall = kind === 'uninstall';
   const expires=Date.parse(String(current?.expires_at??current?.plan?.expires_at??''));
   const expired=runtime&&current ? runtimePlanExpired(current as AgentRuntimePlan) : Number.isFinite(expires)&&expires<=Date.now();
   const reviewable=status==='awaiting_approval'&&!expired&&!readError&&!!(current&&preview(kind,current));
-  const canCancelRuntime=runtime&&status==='awaiting_approval'&&!readError;
-  const verifyingRuntime=canApprove&&runtime&&status==='unknown';
-  const originalCredential=current?.plan?.credential_id;
+  const canCancelHostPlan=(runtime||uninstall)&&status==='awaiting_approval'&&!readError;
+  const verifyingHost=canApprove&&(runtime||uninstall)&&status==='unknown';
+  const originalCredential=current?.plan?.credential_id??current?.plan?.credential?.id;
   const verificationReady=sshCredentials?.some(credential=>credential.id===reconcileCredential&&reusableMachineCredential(credential));
   useEffect(()=>{
-    if(!verifyingRuntime||!reference.machineID)return;
+    if(!verifyingHost||!reference.machineID)return;
     const machineID=reference.machineID, control=new AbortController();
     setSSHCredentials(undefined);setCredentialError(false);
     api<SSHAccount[]>(sshAccountPath(machineID),{signal:control.signal}).then(accounts=>{
@@ -146,13 +150,13 @@ export default function NativeApproval({reference, canApprove}: {reference: Ref;
         usable.find(credential=>credential.id===originalCredential)?.id);
     }).catch(()=>{if(!control.signal.aborted)setCredentialError(true);});
     return ()=>control.abort();
-  },[verifyingRuntime,reference.machineID,originalCredential,revision]);
+  },[verifyingHost,reference.machineID,originalCredential,revision]);
 
   async function act(action: 'approve' | 'cancel' | 'reconcile') {
     if(!canApprove||!current||submitting.current||loading||readError)return;
     if(action==='approve'&&(!review||!checked||!reviewable))return;
-    if(runtime&&action==='cancel'&&(!canCancelRuntime||!cancelReview))return;
-    if(runtime&&action==='reconcile'&&(!verifyingRuntime||!verificationReady))return;
+    if((runtime||uninstall)&&action==='cancel'&&(!canCancelHostPlan||!cancelReview))return;
+    if((runtime||uninstall)&&action==='reconcile'&&(!verifyingHost||!verificationReady))return;
     submitting.current=true;setBusy(true);setActionError('');
     try {
       const latest=validate(reference,await api(path));
@@ -161,6 +165,8 @@ export default function NativeApproval({reference, canApprove}: {reference: Ref;
         if(!original||original.revision!==latest.revision||runtimePlanCanonical(original.plan)!==runtimePlanCanonical(latest.plan))
           throw Error(t('原计划已变化，请重新审阅','The original plan changed. Review it again.'));
       }
+      if(uninstall&&latest.plan?.force_unknown)
+        throw Error(t('请在原记录审阅强制维护条件','Review forced maintenance in the original record'));
       if(action==='approve') {
         if(statusOf(latest)!=='awaiting_approval'||!preview(kind,latest)||JSON.stringify(preview(kind,review!))!==JSON.stringify(preview(kind,latest)))
           throw Error(t('原计划已变化，请重新审阅','The original plan changed. Review it again.'));
@@ -177,7 +183,7 @@ export default function NativeApproval({reference, canApprove}: {reference: Ref;
         }
       } else if(action==='reconcile'&&kind==='install'&&statusOf(latest)==='unknown') {
         await post(`${path}/reconcile`,{});
-      } else if(action==='reconcile'&&runtime&&statusOf(latest)==='unknown') {
+      } else if(action==='reconcile'&&(runtime||uninstall)&&statusOf(latest)==='unknown') {
         await post(`${path}/reconcile`,{credential_id:reconcileCredential});
       } else if(action==='cancel'&&statusOf(latest)==='awaiting_approval') {
         await post(`${path}/cancel`,kind==='service'||runtime?{confirm:true}:{});
@@ -207,9 +213,9 @@ export default function NativeApproval({reference, canApprove}: {reference: Ref;
       {current&&kind!=='rollout'&&reviewable&&<Button type="primary" disabled={busy||loading} onClick={()=>{setReview(current);setChecked(false);}}>{t('审阅并确认','Review and confirm')}</Button>}
       {reviewable&&['install','service','operation'].includes(kind)&&<Button disabled={busy||loading} onClick={()=>void act('cancel')}>{t('取消计划','Cancel plan')}</Button>}
       {kind==='install'&&status==='unknown'&&!current?.resolved_at&&<Button loading={busy} disabled={loading||!!readError} onClick={()=>void act('reconcile')}>{t('只读核对首装结果','Verify installation read-only')}</Button>}
-      {canCancelRuntime&&<Button disabled={busy||loading} onClick={()=>setCancelReview(current)}>{t('取消尚未执行的计划','Cancel unexecuted plan')}</Button>}
+      {canCancelHostPlan&&<Button disabled={busy||loading} onClick={()=>setCancelReview(current)}>{t('取消尚未执行的计划','Cancel unexecuted plan')}</Button>}
     </Space>
-    {verifyingRuntime&&<Space wrap>
+    {verifyingHost&&<Space wrap>
       <Select aria-label={t('核对用 SSH 凭据','SSH credential for verification')}
         placeholder={t('选择核对用 SSH 凭据','Select an SSH credential for verification')}
         loading={!sshCredentials&&!credentialError} disabled={busy||!sshCredentials?.length}
@@ -223,22 +229,24 @@ export default function NativeApproval({reference, canApprove}: {reference: Ref;
         {t('查看主机的 SSH 凭据','View host SSH credentials')}
       </Button>}
     </Space>}
-    {runtime&&<Modal open={!!cancelReview} title={t('取消尚未执行的计划','Cancel unexecuted plan')}
+    {(runtime||uninstall)&&<Modal open={!!cancelReview} title={t('取消尚未执行的计划','Cancel unexecuted plan')}
       okText={t('确认取消计划','Confirm cancellation')} cancelText={t('返回','Back')}
-      confirmLoading={busy} okButtonProps={{disabled:!canCancelRuntime||loading,danger:true}} cancelButtonProps={{disabled:busy}}
+      confirmLoading={busy} okButtonProps={{disabled:!canCancelHostPlan||loading,danger:true}} cancelButtonProps={{disabled:busy}}
       onOk={()=>void act('cancel')} onCancel={()=>{if(!submitting.current)setCancelReview(undefined);}} destroyOnHidden>
       <p>{t('取消后，此计划将结束对该主机的维护占用。','Cancelling closes this plan and releases its maintenance hold on the host.')}</p>
     </Modal>}
     {rolloutOpen&&<MachineAgentRolloutDialog existingID={id} onClose={()=>{setRolloutOpen(false);refresh();}}
       onRefresh={async()=>{refresh();}} renderHostReview={update=><AgentUpdateProgress value={update} canApprove={canApprove}/>}/>}
     {kind!=='rollout'&&<Modal open={!!review} title={label} okText={t('确认执行','Confirm execution')} cancelText={t('返回','Back')}
-      confirmLoading={busy} okButtonProps={{disabled:!checked||!reviewable||loading}} cancelButtonProps={{disabled:busy}}
+      confirmLoading={busy} okButtonProps={{disabled:!checked||!reviewable||loading,danger:uninstall}} cancelButtonProps={{disabled:busy}}
       onOk={()=>void act('approve')} onCancel={()=>{if(!submitting.current){setReview(undefined);setChecked(false);}}} destroyOnHidden>
       {review&&<>
         {(destination||release||review.operation)&&<p><strong>{[destination,release,review.operation].filter(Boolean).join(' · ')}</strong></p>}
         {runtime&&<p>{modeName(review.plan.from_mode)} → {modeName(review.plan.runtime_mode)}
           {' · '}{t('权限代次','Permission generation')} {review.plan.previous_generation} → {review.plan.permission_generation}
         </p>}
+        {uninstall&&<Alert showIcon type={review.plan.purge?'warning':'info'}
+          title={review.plan.purge?t('卸载并清除 Agent 配置、身份和缓存','Uninstall and purge Agent configuration, identity and cache'):t('卸载 Agent，保留配置与身份','Uninstall Agent and keep configuration and identity')}/>}
         {!!steps.length&&<ol>{steps.map((step: unknown,index: number)=><li key={index}>{String(step)}</li>)}</ol>}
         <details open={!steps.length}><summary>{t('计划内容与影响','Reviewed configuration and impact')}</summary>
           <pre className="lm-assistant-tool-json lm-assistant-native-preview">{JSON.stringify(preview(kind,review),null,2)}</pre>

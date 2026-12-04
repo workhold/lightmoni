@@ -47,6 +47,7 @@ import { composeDefinition } from "../operations/containers.js";
 import { backupDefinition } from "../operations/backups.js";
 import { ReleaseArtifactStore } from "../deployment/artifact-store.js";
 import { registerAssistant } from "../assistant/index.js";
+import { platformOperations } from "../assistant/platform-operations.js";
 import { registerDashboards } from "../domains/dashboards.js";
 import { registerLogs } from "../domains/logs.js";
 import { registerAlerts } from "../domains/alerts.js";
@@ -257,6 +258,7 @@ export async function createApp(cfg: Config) {
         ...(instrumentation ? {instrumentationService: instrumentation} : {}),
         capabilities,
         taskProposals: capabilities.proposals,
+        platformActions: platformOperations(db, { machines: managedMachines, services: serviceDeployments, schedules: operationSchedules, dashboards }),
       }),
     );
     if (cfg.monitor !== false) {

@@ -120,9 +120,11 @@ export function worker(
             throw Error("invalid Mastra tool request");
           seen.add(frame.id);
           let value: any;
+          let status: "success" | "error" = "success";
           try {
             value = await tool(frame.name!, frame.input);
           } catch (error) {
+            status = "error";
             value = {
               error: error instanceof Error ? error.message : "tool failed",
             };
@@ -130,13 +132,14 @@ export function worker(
           try {
             if (bytes(JSON.stringify(value)) > 128 << 10) throw Error();
           } catch {
+            status = "error";
             value = {
               error:
                 "tool result is too large or cannot be encoded; narrow the query",
             };
           }
           signal.throwIfAborted();
-          send({ type: "tool.response", id: frame.id, value });
+          send({ type: "tool.response", id: frame.id, status, value });
         } else if (frame.type === "event") {
           if (
             !allowedEvents.has(frame.name || "") ||

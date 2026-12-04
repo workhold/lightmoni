@@ -1,14 +1,17 @@
-export type BusyLaneEntry = { holder: string; since: number };
+import { randomUUID } from "node:crypto";
+
+export type BusyLaneEntry = { holder: string; since: number; revision: string };
 export type BusyLane = Map<string, BusyLaneEntry>;
 
 export const holdBusy = (lane: BusyLane, machineID: string, holder: string, at: number) => {
-  const entry = { holder, since: at };
+  const entry = { holder, since: at, revision: randomUUID() };
   lane.set(machineID, entry);
   return entry;
 };
 
 const labels: Record<string, string> = {
   terminal: "终端",
+  "file-session": "文件会话",
   "ssh-check": "SSH 检查",
   "ssh-diagnostics": "SSH 诊断",
   "ssh-command": "SSH 命令",

@@ -473,10 +473,11 @@ export function monitoringTools(
           const selection = input.selection == null ? "auto" : text(input.selection);
           if (selection !== "auto" && selection !== "manual") throw Error("invalid installation account selection");
           if ((selection === "auto" && input.credential_id != null) || (selection === "manual" && input.credential_id == null)) throw Error("manual selection requires credential_id; auto selection forbids it");
-          return machines.installationPreflight(text(input.machine_id), {
+          const check = await machines.installationPreflight(text(input.machine_id), {
             selection,
             ...(input.credential_id == null ? {} : { credential_id: text(input.credential_id) }),
           }, user.id, signal);
+          return { ...check, observation_scope: "agent_installation_preflight" };
         },
       },
       {

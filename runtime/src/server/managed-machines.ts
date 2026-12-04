@@ -209,6 +209,7 @@ export interface SSHCommandConnection {
 }
 
 export interface ManagedMachineStore {
+  hostOperations: HostAssistantOperations;
   agentUpdates?: AgentUpdateStore;
   registerExecutorBootstrap(store: PrivilegedExecutorStore): Module;
   list(): MachineSummary[];
@@ -225,6 +226,24 @@ export interface ManagedMachineStore {
   installationPreflight(machineID:string,input:{selection:'auto'|'manual';credential_id?:string},actorID:string,signal?:AbortSignal):Promise<SSHCheckResult>;
   assistantPlan(machineID: string, input: InstallPlanInput, actorID: string): Record<string, any>;
   assistantDeployment(deploymentID: string): Record<string, any>;
+}
+
+export interface HostAssistantOperations {
+  read(machineID: string): {
+    machine: { id: string; name: string; address: string; port: number; agent_id: string; default_account_id: string; revision: string; host_key_pinned: boolean };
+    ssh_accounts: { id: string; username: string; revision: number; default_credential_id: string; bindings: { id: string; revision: string; active: boolean; method: string; retention: string; expires_at: string }[] }[];
+    occupation: { holder: string; revision: string; since: string } | null;
+    docker_installation: ReturnType<ReturnType<typeof registerMachineDocker>["latest"]>;
+    uninstallations: { id: string; status: string; created_at: string }[];
+  };
+  closeSession(machineID: string, revision: string, actorID: string, reason: string): void;
+  createAccount(machineID: string, username: string, makeDefault: boolean, actorID: string): string;
+  setDefaultAccount(machineID: string, accountID: string, actorID: string): void;
+  setDefaultCredential(machineID: string, accountID: string, credentialID: string, actorID: string): void;
+  removeAccount(machineID: string, accountID: string, actorID: string): void;
+  docker: ReturnType<typeof registerMachineDocker>;
+  prepareUninstallation(machineID: string, input: { credential_id?: string; mode?: "standard" | "recovery"; reason: string; purge?: boolean }, actorID: string, signal: AbortSignal): Promise<Record<string, any>>;
+  getUninstallation(machineID: string, operationID: string): Record<string, any>;
 }
 
 export interface ManagedMachinesOptions {
@@ -252,7 +271,7 @@ export interface TerminalLease {
   release(): void;
 }
 export interface MachineTerminalAccess {
-  acquireTerminal(machineID: string, credentialID: string | undefined, invalidate: () => void): TerminalLease;
+  acquireTerminal(machineID: string, credentialID: string | undefined, invalidate: () => void, holder?: "terminal" | "file-session"): TerminalLease;
 }
 
 export function registerManagedMachines(deps: Dependencies, options: ManagedMachinesOptions = {}): Module & ManagedMachineStore & MachineTerminalAccess {
@@ -380,7 +399,7 @@ export function registerManagedMachines(deps: Dependencies, options: ManagedMach
     const lane = busy.get(machineID);
     if (!lane) return { machine_id: machineID, released: false };
     busy.delete(machineID);
-    if (lane.holder === "ssh-diagnostics" || lane.holder === "ssh-command") sshLeases.get(machineID)?.invalidate();
+    if (["terminal", "file-session", "ssh-diagnostics", "ssh-command"].includes(lane.holder)) sshLeases.get(machineID)?.invalidate();
     deps.logger.warn({ event: "machine_busy_release", machine_id: machineID, holder: lane.holder, since: iso(new Date(lane.since)), actor_id: actor, reason });
     return { machine_id: machineID, released: true, holder: lane.holder, since: iso(new Date(lane.since)) };
   };
@@ -701,6 +720,7 @@ export function registerManagedMachines(deps: Dependencies, options: ManagedMach
     credentialID: string | undefined,
     invalidate: () => void,
     automated?: { holder: "ssh-diagnostics" | "ssh-command"; authorized: () => boolean },
+    holder: "terminal" | "file-session" = "terminal",
   ): TerminalLease => {
     if (automated?.holder === "ssh-diagnostics") {
       // A durable maintenance fence can outlive the active SSH connection.
@@ -744,20 +764,22 @@ export function registerManagedMachines(deps: Dependencies, options: ManagedMach
         if (released) return;
         released = true;
         lease.privateKey = ""; lease.password = "";
-        if (credential.method === "password" && credential.retention === "one_time") clearCredential(credential.id, "consumed");
         if (sshLeases.get(machineID) === connection) sshLeases.delete(machineID);
         if (busy.get(machineID) === lane) busy.delete(machineID);
+        if (credential.method === "password" && credential.retention === "one_time") clearCredential(credential.id, "consumed");
       },
     };
     let revision = targetRevision(machine);
     let released = false;
-    const lane = holdBusy(busy, machineID, automated?.holder ?? "terminal", now().getTime());
-    const connection = { credentialID: credential.id, invalidate };
+    const lane = holdBusy(busy, machineID, automated?.holder ?? holder, now().getTime());
+    const connection = { credentialID: credential.id, invalidate: () => {
+      try { invalidate(); } finally { lease.release(); }
+    } };
     sshLeases.set(machineID, connection);
     return lease;
   };
-  const acquireTerminal: MachineTerminalAccess["acquireTerminal"] = (machineID, credentialID, invalidate) =>
-    acquireSSHLease(machineID, credentialID, invalidate);
+  const acquireTerminal: MachineTerminalAccess["acquireTerminal"] = (machineID, credentialID, invalidate, holder) =>
+    acquireSSHLease(machineID, credentialID, invalidate, undefined, holder);
   const decryptSecret = (machineID: string, credential: any) => {
     try {
       const envelope = parseJSON<{connection_credential_id?: string; secret?: string}>(deps.decrypt(credential.secret_encrypted), {});
@@ -1053,7 +1075,7 @@ export function registerManagedMachines(deps: Dependencies, options: ManagedMach
     const current = get(machineID), check = checked(current, input.check_id, input.credential_id);
     const { machine, credential } = sshCredential(machineID, check.credential_id);
     if (!replaceableAgentBinding(db, machine.agent_id, iso(now())) || check.agent_installation?.state !== "absent") fail(409, "已发现或无法排除已有 Agent 安装，请先核对现有节点，不可覆盖安装");
-    const version = text(input.version ?? "0.1.56", "version", 64), arch = text(input.arch ?? check.arch, "arch", 16);
+    const version = text(input.version ?? "0.1.58", "version", 64), arch = text(input.arch ?? check.arch, "arch", 16);
     if (!VERSION.test(version) || !ARCHES.has(arch)) fail(400, "invalid version or arch");
     if (arch !== check.arch) fail(409, "所选架构与 SSH 检查结果不一致");
     const at = now(), deploymentID = id();
@@ -1249,36 +1271,69 @@ export function registerManagedMachines(deps: Dependencies, options: ManagedMach
   router.get('/api/v1/machines/:id/installation-preflights',safe(ctx=>{admin(ctx);ensureMachine(ctx.params.id);ctx.json(db.all<any>('SELECT * FROM machine_installation_selections WHERE machine_id=? ORDER BY created_at DESC,rowid DESC LIMIT 100',ctx.params.id).map(value=>({...value,attempts:db.all<any>('SELECT ordinal,credential_id,account_id,username,account_revision,status,check_id,result_json,created_at,finished_at FROM machine_installation_selection_attempts WHERE selection_id=? ORDER BY ordinal',value.id).map(attempt=>({...attempt,result:parseJSON(attempt.result_json,{}) ,result_json:undefined}))})));}));
   router.post("/api/v1/machines/:id/agent-link", safe(ctx => { admin(ctx); fail(410, "手工关联 Agent 已移除；请从已登记主机部署 Agent"); }));
   router.get('/api/v1/machines/:id/accounts',safe(ctx=>{admin(ctx);ensureMachine(ctx.params.id);ctx.json(accountRows(ctx.params.id));}));
-  router.post('/api/v1/machines/:id/accounts',safe(async ctx=>{
-    admin(ctx);ensureMachine(ctx.params.id);const input=parameters(await machineBody(ctx),['username','make_default']);
-    const username=validateSSHUsername(input.username);if(input.make_default!==undefined&&typeof input.make_default!=='boolean')fail(400,'invalid make_default');
+  const createAccount: HostAssistantOperations["createAccount"] = (machineID, login, makeDefault, actorID) => {
+    ensureMachine(machineID);
+    const username=validateSSHUsername(login);
     const accountID=id(),at=iso(now());db.transaction(()=>{
-      if(db.get("SELECT id FROM machine_ssh_accounts WHERE machine_id=? AND username=? AND deleted_at=''",ctx.params.id,username))fail(409,'此主机已存在相同 SSH 登录账户');
-      db.run('INSERT INTO machine_ssh_accounts(id,machine_id,username,created_at,created_by,updated_at) VALUES(?,?,?,?,?,?)',accountID,ctx.params.id,username,at,ctx.user.id,at);
-      accountEvent(ctx.params.id,accountID,'created',ctx.user.id,{username});
-      if(input.make_default===true)db.run('UPDATE managed_machines SET default_account_id=? WHERE id=?',accountID,ctx.params.id);
-    });ctx.json(accountRows(ctx.params.id).find(a=>a.id===accountID),201);
-  }));
-  router.put('/api/v1/machines/:id/default-account',safe(async ctx=>{admin(ctx);ensureMachine(ctx.params.id);const input=parameters(await machineBody(ctx),['account_id']);const account=ensureAccount(ctx.params.id,text(input.account_id,'account_id',64));db.transaction(()=>{db.run('UPDATE managed_machines SET default_account_id=? WHERE id=?',account.id,ctx.params.id);accountEvent(ctx.params.id,account.id,'default_account_selected',ctx.user.id);});ctx.json(get(ctx.params.id));}));
-  router.delete('/api/v1/machines/:id/accounts/:accountId',safe(ctx=>{
-    admin(ctx);const machine=ensureMachine(ctx.params.id);const account=ensureAccount(ctx.params.id,ctx.params.accountId);
+      if(db.get("SELECT id FROM machine_ssh_accounts WHERE machine_id=? AND username=? AND deleted_at=''",machineID,username))fail(409,'此主机已存在相同 SSH 登录账户');
+      db.run('INSERT INTO machine_ssh_accounts(id,machine_id,username,created_at,created_by,updated_at) VALUES(?,?,?,?,?,?)',accountID,machineID,username,at,actorID,at);
+      accountEvent(machineID,accountID,'created',actorID,{username});
+      if(makeDefault)db.run('UPDATE managed_machines SET default_account_id=? WHERE id=?',accountID,machineID);
+    });
+    return accountID;
+  };
+  const setDefaultAccount: HostAssistantOperations["setDefaultAccount"] = (machineID, accountID, actorID) => {
+    ensureMachine(machineID);
+    const account=ensureAccount(machineID,text(accountID,'account_id',64));
+    db.transaction(()=>{
+      db.run('UPDATE managed_machines SET default_account_id=? WHERE id=?',account.id,machineID);
+      accountEvent(machineID,account.id,'default_account_selected',actorID);
+    });
+  };
+  const removeAccount: HostAssistantOperations["removeAccount"] = (machineID, accountID, actorID) => {
+    const machine=ensureMachine(machineID),account=ensureAccount(machineID,accountID);
     idle(machine.id);
     const assertAccountDeletable=()=>{assertNoDockerInstallation(db,machine.id);if(busy.has(machine.id))fail(409,'主机有正在进行的 SSH 操作');assertNoPendingMachineInstallation(db,machine.id,machine.agent_id);assertNoPendingAgentUpdate(db,machine.agent_id,machine.id);assertNoPendingAgentRuntime(db,machine.id,machine.agent_id);uninstallations.assertFree(machine.id);if(hasActiveTaskRuns(db,machine.agent_id,machine.id))fail(409,'主机存在未决任务，请先核对执行结果');};
     assertAccountDeletable();
-    db.transaction(()=>{assertAccountDeletable();ensureAccount(machine.id,account.id);for(const binding of db.all<{id:string}>('SELECT id FROM machine_credentials WHERE account_id=?',account.id))clearCredential(binding.id,'revoked',ctx.user.id,true);
-      db.run("UPDATE machine_ssh_accounts SET deleted_at=?,updated_at=?,revision=revision+1 WHERE id=? AND deleted_at=''",iso(now()),iso(now()),account.id);
+    db.transaction(()=>{
+      assertAccountDeletable();
+      ensureAccount(machine.id,account.id);
+      for(const binding of db.all<{id:string}>('SELECT id FROM machine_credentials WHERE account_id=?',account.id))
+        clearCredential(binding.id,'revoked',actorID,true);
+      const at = iso(now());
+      db.run("UPDATE machine_ssh_accounts SET deleted_at=?,updated_at=?,revision=revision+1 WHERE id=? AND deleted_at=''",at,at,account.id);
       db.run("UPDATE managed_machines SET default_account_id='' WHERE id=? AND default_account_id=?",machine.id,account.id);
-      accountEvent(machine.id,account.id,'deleted',ctx.user.id,{username:account.username,revision:account.revision});
-    });ctx.json({ok:true});
+      accountEvent(machine.id,account.id,'deleted',actorID,{username:account.username,revision:account.revision});
+    });
+  };
+  const setDefaultCredential: HostAssistantOperations["setDefaultCredential"] = (machineID, accountID, credentialID, actorID) => {
+    ensureMachine(machineID);
+    const credential = ensureCredential(machineID,text(credentialID,"credential_id",64));
+    ensureAccount(machineID,accountID);if(credential.account_id!==accountID)fail(404,'连接凭据不属于此 SSH 账户');
+    db.transaction(() => {
+      db.run("UPDATE machine_ssh_accounts SET default_credential_id=? WHERE id=?",credential.id,accountID);
+      accountEvent(machineID,accountID,'default_credential_selected',actorID,{credential_id:credential.id});
+    });
+  };
+  router.post('/api/v1/machines/:id/accounts',safe(async ctx=>{
+    admin(ctx);const input=parameters(await machineBody(ctx),['username','make_default']);
+    if(input.make_default!==undefined&&typeof input.make_default!=='boolean')fail(400,'invalid make_default');
+    const accountID=createAccount(ctx.params.id,input.username,input.make_default===true,ctx.user.id);
+    ctx.json(accountRows(ctx.params.id).find(a=>a.id===accountID),201);
+  }));
+  router.put('/api/v1/machines/:id/default-account',safe(async ctx=>{
+    admin(ctx);const input=parameters(await machineBody(ctx),['account_id']);
+    setDefaultAccount(ctx.params.id,input.account_id,ctx.user.id);
+    ctx.json(get(ctx.params.id));
+  }));
+  router.delete('/api/v1/machines/:id/accounts/:accountId',safe(ctx=>{
+    admin(ctx);removeAccount(ctx.params.id,ctx.params.accountId,ctx.user.id);ctx.json({ok:true});
   }));
   router.post('/api/v1/machines/:id/accounts/:accountId/credentials',safe(addCredential));
   router.put("/api/v1/machines/:id/accounts/:accountId/default-credential", safe(async ctx => {
-    admin(ctx); ensureMachine(ctx.params.id);
+    admin(ctx);
     const input = parameters(await machineBody(ctx),["credential_id"]);
-    const credential = ensureCredential(ctx.params.id,text(input.credential_id,"credential_id",64));
-    ensureAccount(ctx.params.id,ctx.params.accountId);if(credential.account_id!==ctx.params.accountId)fail(404,'连接凭据不属于此 SSH 账户');
-    db.run("UPDATE machine_ssh_accounts SET default_credential_id=? WHERE id=?",credential.id,ctx.params.accountId);
-    accountEvent(ctx.params.id,ctx.params.accountId,'default_credential_selected',ctx.user.id,{credential_id:credential.id});
+    setDefaultCredential(ctx.params.id,ctx.params.accountId,input.credential_id,ctx.user.id);
     ctx.json(get(ctx.params.id));
   }));
   router.delete("/api/v1/machines/:id/accounts/:accountId/credentials/:credentialId", safe((ctx) => {
@@ -1358,7 +1413,53 @@ export function registerManagedMachines(deps: Dependencies, options: ManagedMach
     return { id: value.id, machine_id: value.machine_id, status: value.status, version: value.version, arch: value.arch, plan: parseJSON(value.plan_json, {}), receipt, error: value.error, created_at: value.created_at, started_at: value.started_at, finished_at: value.finished_at,
       enrollment_id:value.enrollment_id,execution_stage:value.execution_stage,resolved_at:value.resolved_at,resolved_by:value.resolved_by,resolution_reason:value.resolution_reason };
   };
-  return { list, get, assistantList, assistantGet, checkSSH, diagnoseSSH, assistantRuntimeMaintenance, snapshotSSHCommand, acquireSSHCommand, installationPreflight, assistantPlan, assistantDeployment, acquireTerminal, agentUpdates,
+  const hostOperations: HostAssistantOperations = {
+    read(machineID) {
+      const machine = ensureMachine(machineID);
+      const bindings = db.all<any>("SELECT * FROM effective_machine_credentials WHERE machine_id=? ORDER BY created_at,id", machineID);
+      const accounts = db.all<{ id: string; username: string; revision: number; default_credential_id: string }>(
+        "SELECT id,username,revision,default_credential_id FROM machine_ssh_accounts WHERE machine_id=? AND deleted_at='' ORDER BY created_at,id", machineID,
+      );
+      const lane = busy.get(machineID);
+      return {
+        machine: {
+          id: machine.id, name: machine.name, address: machine.address, port: machine.port,
+          agent_id: machine.agent_id, default_account_id: machine.default_account_id,
+          revision: targetRevision(machine), host_key_pinned: Boolean(machine.host_key_fingerprint),
+        },
+        ssh_accounts: accounts.map(account => ({
+          ...account,
+          bindings: bindings.filter(binding => binding.account_id === account.id).map(binding => ({
+            id: binding.id, method: binding.method, retention: binding.retention, expires_at: binding.expires_at,
+            revision: automatedBindingRevision(binding),
+            active: !binding.revoked_at && !binding.secret_cleared_at && Boolean(binding.secret_encrypted) && machineCredentialCurrent(binding, now()),
+          })),
+        })),
+        occupation: lane ? { holder: lane.holder, revision: lane.revision, since: iso(new Date(lane.since)) } : null,
+        docker_installation: dockerInstallations.latest(machineID),
+        uninstallations: db.all<{ id: string; status: string; created_at: string }>(
+          "SELECT id,status,created_at FROM machine_uninstallations WHERE machine_id=? ORDER BY created_at DESC,rowid DESC LIMIT 10", machineID,
+        ),
+      };
+    },
+    closeSession(machineID, revision, actorID, reason) {
+      requireActiveAdmin(actorID);
+      const lane = busy.get(machineID);
+      if (!lane || lane.revision !== revision || !["terminal", "file-session"].includes(lane.holder) || !sshLeases.has(machineID))
+        fail(409, "SSH session changed; read the current occupation before requesting release.");
+      releaseBusy(machineID, actorID, reason);
+    },
+    createAccount, setDefaultAccount, setDefaultCredential, removeAccount, docker: dockerInstallations,
+    async prepareUninstallation(machineID, input, actorID, signal) {
+      requireActiveAdmin(actorID);
+      const selected = sshCredential(machineID, input.credential_id);
+      const check = await checkSSH(machineID, { credential_id: selected.credential.id }, actorID, signal);
+      requireActiveAdmin(actorID);
+      return uninstallations.prepare(machineID, { ...input, check_id: check.id, credential_id: selected.credential.id }, actorID, signal);
+    },
+    getUninstallation: uninstallations.get,
+  };
+  return { list, get, assistantList, assistantGet, checkSSH, diagnoseSSH, assistantRuntimeMaintenance, snapshotSSHCommand, acquireSSHCommand, installationPreflight, assistantPlan, assistantDeployment, acquireTerminal, agentUpdates, hostOperations,
     registerExecutorBootstrap(store) {
       executorStore=store;
       const access={get,idle,revision:targetRevision,credential:sshCredential,authentication,markCredentialUsed,busy,runner:runSSH,safe,check:checkSSH};

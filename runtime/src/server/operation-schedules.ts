@@ -31,6 +31,7 @@ export function cronMatches(cron: string, timezone: string, at: Date) {
 }
 export function registerOperationSchedules(deps: Dependencies, ops: OperationsStore): Module & {
   create(v: any, actor: string): any; update(id: string, v: any, actor: string): any;
+  preview(v: any, scheduleID?: string): { current: any; change: any };
   get(id: string): any; list(): any[]; fires(id: string): any[]; tick(): void;
 } {
   const { db, router } = deps;
@@ -53,6 +54,20 @@ export function registerOperationSchedules(deps: Dependencies, ops: OperationsSt
     const name = v.name ?? resource.name ?? v.resource_id; if (typeof name !== "string" || !name.trim() || name.length > 128) fail(400, "invalid schedule name");
     return { resource, input, name: name.trim(), ...validateCron(v.cron, v.timezone) };
   }
+  const preview = (v: any, scheduleID?: string) => {
+    const current = scheduleID ? get(scheduleID) : null;
+    if (current && current.revision !== v.revision) fail(409, "schedule revision changed");
+    const combined = { ...current, ...v }, checked = validate(combined);
+    return {
+      current,
+      change: {
+        ...(current ? { schedule_id: current.id, revision: current.revision } : {}),
+        resource_id: combined.resource_id, resource_revision: combined.resource_revision,
+        operation: combined.operation, input: checked.input, name: checked.name,
+        cron: checked.cron, timezone: checked.timezone, enabled: Boolean(combined.enabled),
+      },
+    };
+  };
   const disable = (scheduleID: string, reason: string) => db.run("UPDATE ops_schedules SET enabled=0,disabled_reason=?,updated_at=? WHERE id=?", reason, deps.now().toISOString(), scheduleID);
   const create = (v: any, actor: string) => {
     const checked = validate(v), scheduleID = id(), now = deps.now().toISOString();
@@ -108,7 +123,7 @@ export function registerOperationSchedules(deps: Dependencies, ops: OperationsSt
   router.put("/api/v1/operation-schedules/:id", safe(async ctx => ctx.json({ schedule: update(ctx.params.id, await ctx.body(), ctx.user.id) })));
   router.delete("/api/v1/operation-schedules/:id", safe(async ctx => { const r = row(ctx.params.id), v = await ctx.body(); if (v.revision !== r.revision) fail(409, "schedule revision changed"); if (fires(r.id).some(f => ACTIVE.has(f.state))) fail(409, "schedule has an active run"); db.transaction(() => { db.run("DELETE FROM ops_schedule_fires WHERE schedule_id=?", r.id); db.run("DELETE FROM ops_schedules WHERE id=?", r.id); }); ctx.json({ ok: true }); }));
   router.post("/api/v1/operation-schedules/:id/run", safe(async ctx => { const r = row(ctx.params.id), v = await ctx.body(); if (v.revision !== r.revision) fail(409, "schedule revision changed"); if (r.disabled_reason === "unknown_result") fail(409, "unknown result requires explicit schedule reauthorization"); const result = fire(r, "manual:" + id(), ctx.user.id); if (!result) fail(409, "schedule authorization is no longer valid"); ctx.json({ fire: result }, 202); }));
-  return { get, list, fires, create, update, tick,
+  return { get, list, fires, create, update, preview, tick,
     start() {
       if (timer) return;
       for (const r of db.all<any>("SELECT schedule_id FROM ops_schedule_fires WHERE state='dispatching'")) { disable(r.schedule_id, "unknown_result"); }

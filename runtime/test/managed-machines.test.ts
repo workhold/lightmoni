@@ -555,7 +555,7 @@ test('deleted SSH accounts retain history and a recreated username inherits no c
  const lease=f.machines.acquireTerminal(h.id,h.credential,()=>{});
  assert.equal((await f.rawRequest(`/machines/${h.id}/accounts/${old}`,'DELETE')).status,409);lease.release();
  assert.equal((await f.rawRequest(`/machines/${h.id}/accounts/${old}`,'DELETE')).status,200);
- assert.equal((await f.rawRequest(`/machines/${h.id}/ssh-check`,'POST',{credential_id:h.credential})).status,404);
+ const missing=await f.rawRequest(`/machines/${h.id}/ssh-check`,'POST',{credential_id:h.credential});assert.equal(missing.status,404,missing.raw);
  assert.equal(f.machines.get(h.id).default_account_id,'');assert.equal(f.machines.get(h.id).accounts.length,0);
  assert.equal(f.db.get<any>('SELECT count(*) n FROM machine_credential_events WHERE credential_id=?',h.credential)?.n,2);
  assert.ok(f.db.get<any>('SELECT deleted_at FROM machine_ssh_accounts WHERE id=?',old)?.deleted_at);
@@ -1074,6 +1074,30 @@ async function recoveryHost(f:Awaited<ReturnType<typeof fixture>>,name='recovery
  const h=await host(f,name),checked=await f.request(`/machines/${h.id}/ssh-check`,'POST',{});assert.equal(checked.status,200,checked.raw);return {...h,check:checked.data.id};
 }
 const recoveryPlan=(f:Awaited<ReturnType<typeof fixture>>,h:{id:string;check:string;credential:string},extra:any={})=>f.request(`/machines/${h.id}/uninstallations/plan`,'POST',{check_id:h.check,credential_id:h.credential,mode:'recovery',reason:'已核对 SSH 主机，仅恢复卸载固定 Agent 路径',...extra});
+
+test('assistant Agent removal prepares the native plan and only explicit approval removes it',async t=>{
+ const {hostOperationTools}=await import('../src/assistant/platform-operations.js');
+ let removed=false;
+ const f=await fixture(t,{},async input=>{
+  if(input.command.includes('systemctl stop'))removed=true;
+  return {stdout:input.command.includes('LMREMOVE')?probeOutput('',removed,{identity:'missing',complete:false}):checkOutput,stderr:'',stages:[]};
+ },true), h=await host(f,'assistant-removal');
+ const tools=hostOperationTools(f.machines);
+ const prepare=tools.find(tool=>tool.name==='propose_agent_uninstall')!;
+ const read=tools.find(tool=>tool.name==='get_agent_uninstall')!;
+ const signal=new AbortController().signal;
+ const input={machine_id:h.id,credential_id:h.credential,mode:'recovery',reason:'Verify removal fixture'};
+ await assert.rejects(prepare.execute({...input,force_unknown:true},signal,f.user),/invalid input/);
+ const draft=await prepare.execute(input,signal,f.user);
+ assert.equal(draft.status,'awaiting_approval');
+ assert.equal(draft.purge,false);
+ assert.equal(removed,false);
+ const applied=await f.request(`/machines/${h.id}/uninstallations/${draft.id}/apply`,'POST',{confirm:true});
+ assert.equal(applied.status,200,applied.raw);
+ assert.equal(removed,true);
+ assert.equal(applied.data.receipt.data_retained,true);
+ assert.equal((await read.execute({machine_id:h.id,uninstallation_id:draft.id},signal,f.user)).status,'succeeded');
+});
 
 test('recovery handles an unregistered actual Agent without rebinding or revoking an unrelated prior identity',async t=>{
  let removed=false,purged=false;const f=await fixture(t,{},async input=>{if(input.command.includes('systemctl stop')){removed=true;purged=true;}return {stdout:input.command.includes('LMREMOVE')?probeOutput('foreign-agent',removed,{purged}):checkOutput,stderr:'',stages:[]};}),h=await recoveryHost(f);

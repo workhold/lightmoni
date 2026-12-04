@@ -3,6 +3,7 @@ import { useSearchParams } from 'react-router-dom';
 import { CloudUploadOutlined, PlusOutlined, ReloadOutlined, SafetyCertificateOutlined, UploadOutlined } from '@ant-design/icons';
 import { Alert, App, Button, Card, Descriptions, Divider, Empty, Form, Input, Modal, Popconfirm, Select, Space, Spin, Table, Tag, Typography, Upload } from '../shared/ui';
 import { api, post } from '../shared/api';
+import { RELEASE_ARTIFACT_MAX_BYTES, uploadServiceArtifact } from '../shared/release-artifact';
 import { useI18n } from '../shared/i18n';
 import type { User } from '../shared/types';
 import './service-deployments.css';
@@ -19,8 +20,6 @@ type Event = { id: string; phase: string; state: string; code: string; summary: 
 type ServiceDetail = { service: Service; targets: Target[]; releases: Release[]; deployments: Deployment[] };
 
 const statusColor: Record<string, string> = { unknown: 'warning', succeeded: 'success', running: 'processing', agent_ready: 'processing', staging: 'processing', activating: 'processing', verifying: 'processing', awaiting_approval: 'warning', failed: 'error', rollback_pending: 'warning', rolling_back: 'processing', rolled_back: 'default', cancelled: 'default' };
-const RELEASE_ARTIFACT_MAX_BYTES = 64 * 1024 * 1024;
-const RELEASE_ARTIFACT_CONTENT_TYPE = 'application/vnd.lightmoni.release+gzip';
 const activeDeploymentStates = new Set(['preflight', 'agent_ready', 'staging', 'activating', 'verifying', 'running', 'rollback_pending', 'rolling_back']);
 
 function hasActiveWork(detail?: ServiceDetail) {
@@ -30,11 +29,6 @@ function hasActiveWork(detail?: ServiceDetail) {
 
 function chosenDeployment(detail: ServiceDetail | undefined, id: string) {
   return id ? detail?.deployments.find(deployment => deployment.id === id) : detail?.deployments[0];
-}
-
-async function sha256(file: File) {
-  const bytes = new Uint8Array(await crypto.subtle.digest('SHA-256', await file.arrayBuffer()));
-  return Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
 }
 
 export default function ServiceDeploymentsPage({ user }: { user: User }) {
@@ -193,12 +187,7 @@ export default function ServiceDeploymentsPage({ user }: { user: User }) {
       const release = uploadRelease || await post<Release>(`/services/${encodeURIComponent(detail.service.id)}/releases`, { ...values, manifest: {} });
       pendingRelease = release;
       if (!uploadRelease) setUploadRelease(release);
-      const digest = await sha256(uploadFile);
-      await api(`/services/${encodeURIComponent(detail.service.id)}/releases/${encodeURIComponent(release.id)}/artifact`, {
-        method: 'PUT',
-        body: uploadFile,
-        headers: { 'Content-Type': RELEASE_ARTIFACT_CONTENT_TYPE, 'X-Artifact-Sha256': digest },
-      });
+      await uploadServiceArtifact(detail.service.id, release.id, uploadFile);
       setReleaseModal(false); setUploadRelease(undefined); setUploadFile(undefined); releaseForm.resetFields();
       refresh();
       void message.success(t('制品上传并校验通过；刷新后的就绪版本可用于生成部署计划。', 'Artifact uploaded and verified. The refreshed ready release can now be used to create a deployment plan.'));

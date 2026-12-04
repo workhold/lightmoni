@@ -15,9 +15,10 @@ import {
 import { type Input } from "./protocol.js";
 
 const controller = new AbortController();
+type ToolReply = { value: any; status?: "success" | "error" };
 const pending = new Map<
   string,
-  { resolve: (value: any) => void; reject: (err: Error) => void }
+  { resolve: (reply: ToolReply) => void; reject: (err: Error) => void }
 >();
 let started = false;
 const lines = createInterface({ input: process.stdin, crlfDelay: Infinity });
@@ -76,7 +77,7 @@ lines.on("line", (line) => {
         process.exitCode = 0;
       });
   } else if (frame.type === "tool.response" && pending.has(frame.id)) {
-    pending.get(frame.id)!.resolve(frame.value);
+    pending.get(frame.id)!.resolve({ value: frame.value, status: frame.status });
     pending.delete(frame.id);
   } else {
     fail("protocol_error");
@@ -124,12 +125,12 @@ async function run(input: Input) {
           const id = ctx?.agent?.toolCallId;
           if (!id) throw Error("protocol_error");
           publishCall(id, t.name, args);
-          const value = await new Promise<any>((resolve, reject) => {
+          const { value, status } = await new Promise<ToolReply>((resolve, reject) => {
             pending.set(id, { resolve, reject });
             write({ type: "tool.request", id, name: t.name, input: args });
           });
           signal.throwIfAborted();
-          publishResult(id, t.name, value, value?.error ? "error" : "success");
+          publishResult(id, t.name, value, status ?? (value?.error ? "error" : "success"));
           return value;
         },
       }),

@@ -1,6 +1,6 @@
 #!/bin/sh
 set -eu
-version=0.1.56
+version=0.1.58
 output=runtime/downloads
 if [ "$#" -gt 0 ]; then version=$1; fi
 if [ "$#" -gt 1 ]; then output=$2; fi
