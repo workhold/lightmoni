@@ -121,28 +121,35 @@ export function registerMachineUninstallations(deps: Dependencies, access: Acces
   const base="/api/v1/machines/:id/uninstallations";
   router.get(base,access.safe(ctx=>{deps.auth.requireAdmin(ctx);access.get(ctx.params.id);ctx.json(list(ctx.params.id));}));
   router.get(base+"/:uninstallationId",access.safe(ctx=>{deps.auth.requireAdmin(ctx);access.get(ctx.params.id);ctx.json(decode(row(ctx.params.id,ctx.params.uninstallationId)));}));
-  router.post(base+"/plan",access.safe(async ctx=>{
-    deps.auth.requireAdmin(ctx);const input=await body(ctx,["check_id","credential_id","mode","reason","purge","force_unknown","force_reason"]);
+  const prepare = async (machineID: string, input: Record<string, any>, actorID: string, signal: AbortSignal, authorizeOverride?: () => void) => {
     const mode=input.mode??"standard",purge=input.purge??false,reason=input.reason??"";
     if(input.force_unknown!==undefined&&typeof input.force_unknown!=='boolean'||!input.force_unknown&&input.force_reason!==undefined||input.force_unknown&&typeof input.force_reason!=='string')fail(400,'invalid force_unknown');
-    if(input.force_unknown)human(ctx);
+    if (input.force_unknown) {
+      if (!authorizeOverride) fail(403, "human_admin_session_required");
+      authorizeOverride();
+    }
     if(!["standard","recovery"].includes(mode) || typeof purge!=="boolean" || typeof reason!=="string" || Buffer.byteLength(reason)>1000 || /[\u0000-\u001f\u007f]/.test(reason) || mode==="recovery"&&!reason.trim()) fail(400,"恢复卸载需要明确模式和非空原因，数据清除必须为布尔值");
-    access.idle(ctx.params.id);assertFree(ctx.params.id);
-    const {machine,credential}=access.credential(ctx.params.id,input.credential_id),check=access.checked(machine,input.check_id,credential.id);
+    access.idle(machineID);assertFree(machineID);
+    const {machine,credential}=access.credential(machineID,input.credential_id),check=access.checked(machine,input.check_id,credential.id);
     const override=input.force_unknown?captureMaintenanceOverride(deps,machine.agent_id,machine.id,input.force_reason):undefined;
     relation(machine,"",mode==="standard"?"recovery":mode,'',override);
     const preparation=prepareMachineMaintenance(deps,machine.id,machine.agent_id,false,override);
     holdBusy(access.busy, machine.id, "uninstallation", deps.now().getTime());
     try{
-      const observed=await probe(machine,credential,ctx.signal);assertObservation(machine,observed,mode,preparation.token,override);
+      const observed=await probe(machine,credential,signal);assertObservation(machine,observed,mode,preparation.token,override);
       if(mode==="standard"&&observed.installation!=="present" || mode==="recovery"&&observed.installation==="absent"&&!observed.config_present&&!observed.data_present) fail(409,"远端 Agent 已移除，没有待卸载内容");
       const current=access.get(machine.id),selected=access.credential(machine.id,credential.id);assertSSHAccount(selected.machine,sshAccountSnapshot(machine));if(sshCredentialRevision(selected.credential)!==sshCredentialRevision(credential))fail(409,"ssh_credential_changed");access.checked(selected.machine,input.check_id,credential.id);assertFree(machine.id);
       if(access.revision(current)!==access.revision(machine)||current.agent_id!==machine.agent_id||current.name!==machine.name)fail(409,"主机在检查期间变化，请重新计划");
       const operationID=id(),plan={mode,reason:reason.trim(),purge,...(override?{force_unknown:override}:{}),machine:{id:machine.id,name:machine.name,address:machine.address,port:machine.port,agent_id:machine.agent_id},agent_id:observed.agent_id,observation:observed,ssh_account:sshAccountSnapshot(machine),credential_revision:sshCredentialRevision(credential),execution_identity:executionIdentity(machine.id),credential_revocation_scope:revocationScope(current,observed),credential:{id:credential.id,method:credential.method,retention:credential.retention,expires_at:credential.expires_at},check_id:check.id,target_revision:access.revision(machine),expires_at:check.expires_at,
         steps:["核对固定 SSH 目标和已审阅的远端证据","停止并禁用受管 Agent 与签名 helper 服务","复验任务账本后移除固定程序、helper 状态",purge?"明确清除 Agent 配置、身份和缓存":"保留 Agent 配置、身份和缓存","核验结果并仅撤销确属本主机的凭据"],retained_paths:purge?["/var/lib/lightmoni-agent/operations"]:retainedAgentPaths,removed_paths:purge?[...removedAgentPaths,"/etc/lightmoni-agent","/var/lib/lightmoni-agent/identity.json"]:removedAgentPaths,warnings:["业务数据、系统账户和平台主机记录保留。",purge?"Agent 配置、身份及缓存将清除；应用运行目录和持久数据保留，完成后可全新接入。":"保留数据会继续触发 fresh 保护，重新接入前需明确清除。","派发后中断进入未知结果，仅可只读核对，不自动重放。"]};
-      db.transaction(()=>{assertFree(machine.id);relation(current,observed.agent_id,mode,preparation.token,override);db.run("INSERT INTO machine_uninstallations(id,machine_id,agent_id,credential_id,status,plan_json,created_at,created_by) VALUES(?,?,?,?,? ,?,?,?)",operationID,machine.id,observed.agent_id,credential.id,"awaiting_approval",JSON.stringify(plan),at(),ctx.user.id);});
-      ctx.json({...decode(row(machine.id,operationID)),review_url:`/machines?machine=${machine.id}&uninstallation=${operationID}`},201);
+      db.transaction(()=>{assertFree(machine.id);relation(current,observed.agent_id,mode,preparation.token,override);db.run("INSERT INTO machine_uninstallations(id,machine_id,agent_id,credential_id,status,plan_json,created_at,created_by) VALUES(?,?,?,?,? ,?,?,?)",operationID,machine.id,observed.agent_id,credential.id,"awaiting_approval",JSON.stringify(plan),at(),actorID);});
+      return {...decode(row(machine.id,operationID)),review_url:`/machines?machine=${machine.id}&uninstallation=${operationID}`};
     }finally{preparation.release();access.busy.delete(machine.id);}
+  };
+  router.post(base+"/plan",access.safe(async ctx=>{
+    deps.auth.requireAdmin(ctx);
+    const input=await body(ctx,["check_id","credential_id","mode","reason","purge","force_unknown","force_reason"]);
+    ctx.json(await prepare(ctx.params.id,input,ctx.user.id,ctx.signal,()=>human(ctx)),201);
   }));
   router.post(base+"/:uninstallationId/cancel",access.safe(async ctx=>{deps.auth.requireAdmin(ctx);await body(ctx,[]);access.idle(ctx.params.id);const operation=row(ctx.params.id,ctx.params.uninstallationId);if(!["awaiting_approval","cancelled"].includes(operation.status))fail(409,"只能取消尚未执行的卸载计划");db.run("UPDATE machine_uninstallations SET status='cancelled',finished_at=? WHERE id=? AND status='awaiting_approval'",at(),operation.id);ctx.json(decode(row(operation.machine_id,operation.id)));}));
   router.post(base+"/:uninstallationId/apply",access.safe(async ctx=>{
@@ -169,5 +176,5 @@ export function registerMachineUninstallations(deps: Dependencies, access: Acces
       else complete(operation,observed,"unknown",verification);ctx.json(decode(row(machine.id,operation.id)));
     }finally{access.busy.delete(machine.id);}
   }));
-  return {list,pending,assertFree,taskBusy};
+  return {list,pending,assertFree,taskBusy,prepare,get: (machineID: string, operationID: string) => decode(row(machineID, operationID)) };
 }

@@ -273,6 +273,23 @@ export class Dashboards implements Module {
     });
     return d;
   }
+  update(id: string, d: any, overwrite = 0): any {
+    const expected = overwrite > 0 ? overwrite : d.revision;
+    const next = { ...d, id, revision: expected + 1, updated_at: stamp(this.deps.now()) };
+    delete next.overwrite_revision;
+    return this.deps.db.transaction(() => {
+      const changed = this.deps.db.run(
+        "UPDATE dashboards SET title=?,body=?,revision=?,updated_at=? WHERE id=? AND revision=?",
+        next.title, encode(next), next.revision, next.updated_at, id, expected,
+      ).changes;
+      if (!changed) return undefined;
+      this.deps.db.run(
+        "INSERT INTO dashboard_versions(dashboard_id,revision,body,updated_at,base_revision,overwritten) VALUES(?,?,?,?,?,?)",
+        id, next.revision, encode(next), next.updated_at, expected, overwrite > 0 ? 1 : 0,
+      );
+      return next;
+    });
+  }
   seed(): void {
     this.deps.db.transaction(() => {
       const marker='readable-telemetry-097-v1',updates=systemDashboardQueryUpdates();
@@ -344,37 +361,8 @@ export class Dashboards implements Module {
       if (!Number.isInteger(input.revision) || input.revision < 1)
         c.error(400, "更新需要 revision");
       if ((input.overwrite_revision ?? 0) < 0) c.error(400, "覆盖版本无效");
-      const d = guarded(c, () => normalizeDashboard(input));
-      delete d.overwrite_revision;
-      d.id = c.params.id;
-      const expected =
-        input.overwrite_revision > 0 ? input.overwrite_revision : d.revision;
-      d.revision = expected + 1;
-      d.updated_at = stamp(this.deps.now());
-      let changed = false;
-      db.transaction(() => {
-        const res = db.run(
-          "UPDATE dashboards SET title=?,body=?,revision=?,updated_at=? WHERE id=? AND revision=?",
-          d.title,
-          encode(d),
-          d.revision,
-          d.updated_at,
-          d.id,
-          expected,
-        );
-        changed = Number(res.changes) > 0;
-        if (changed)
-          db.run(
-            "INSERT INTO dashboard_versions(dashboard_id,revision,body,updated_at,base_revision,overwritten) VALUES(?,?,?,?,?,?)",
-            d.id,
-            d.revision,
-            encode(d),
-            d.updated_at,
-            expected,
-            input.overwrite_revision > 0 ? 1 : 0,
-          );
-      });
-      if (!changed)
+      const d = this.update(c.params.id, guarded(c, () => normalizeDashboard(input)), input.overwrite_revision);
+      if (!d)
         return c.json(
           {
             error:

@@ -6,6 +6,7 @@ import {ApplicationObserver} from '../src/agent/application-observer.js';
 import {executeDocker,readDockerInventory} from '../src/agent/docker.js';
 import {operationCommand} from '../src/agent/operations.js';
 import {AgentJobRunner} from '../src/agent/jobs.js';
+import {dockerObservation} from '../src/ops/docker.js';
 
 const path='/ops/machines/machine-a/docker-jobs';
 const inventory=()=>({operation:'inventory',request_id:randomUUID()});
@@ -25,6 +26,28 @@ test('inventory collection preserves old containers and safe diagnostic; query i
  const observer=new ApplicationObserver({} as any,command);
  await Promise.all([observer.refreshInventory(),observer.refreshInventory()]);assert.equal(count,2);
  fail=true;await assert.rejects(observer.refreshInventory());assert.equal(observer.inventory?.containers.length,1);assert.equal(observer.inventory?.error,'docker_permission_denied');assert(observer.inventory?.attempted_at);assert.doesNotMatch(JSON.stringify(observer.inventory),/private/);
+});
+
+test('inventory lookup ignores unrelated and malformed history and preserves newer signed observations',async t=>{
+ const f=await dockerFixture();t.after(()=>f.close());
+ const date=(minute:number)=>new Date(Date.UTC(2026,10,29,0,minute)).toISOString();
+ const snapshot=(minute:number)=>({observed_at:date(minute),state:'ready',truncated:false,containers:[]});
+ const dockerTarget=JSON.stringify({docker_machine_id:'machine-a'});
+ const insert=(id:string,agent:string,state:string,target:string,minute:number,receipt:object={})=>{
+  f.db.run(`INSERT INTO agent_jobs(id,agent_id,deployment_id,operation_id,state,target_json,issued_at,expires_at,receipt_json,created_at,updated_at)
+    VALUES(?,?,?,?,?,?,?,?,?,?,?)`,id,agent,'fixture',id,state,target,date(minute),date(minute+10),JSON.stringify(receipt),date(minute),date(minute));
+ };
+ insert('completed','node-a','succeeded',dockerTarget,1,{snapshot:{docker:{inventory:snapshot(1)}}});
+ insert('pending','node-a','queued',dockerTarget,2);
+ insert('other-host','node-b','queued',dockerTarget,3);
+ insert('other-job','node-a','queued','{}',4);
+ insert('malformed','node-a','succeeded','{',5);
+ const observed=dockerObservation(f.db,'node-a',{docker_inventory:snapshot(0)});
+ assert.equal(observed.snapshot?.observed_at,date(1));
+ assert.equal(observed.activeID,'pending');
+ insert('failed','node-a','failed',dockerTarget,6,{code:'docker_permission_denied'});
+ assert.equal(dockerObservation(f.db,'node-a',{docker_inventory:snapshot(5)}).snapshot?.error,'docker_permission_denied');
+ assert.equal(dockerObservation(f.db,'node-a',{docker_inventory:snapshot(7)}).snapshot?.observed_at,date(7));
 });
 
 test('unverified or mismatched Agent receipts are bounded and cannot report Docker success',async t=>{

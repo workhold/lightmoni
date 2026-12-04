@@ -3,12 +3,14 @@ import {Button,Checkbox,Popconfirm,Progress,Typography} from '../../shared/ui';
 import {api} from '../../shared/api';
 import {useI18n} from '../../shared/i18n';
 import {AgentUpdatePlanSummary} from '../../app/MachineAgentUpdateDialog';
+import MachineAgentRolloutDialog from '../../app/MachineAgentRolloutDialog';
 import {installedRelease,updatePlanExpired,updateMessageText,updateStatusText,updateIsActive,type AgentUpdate} from '../../app/agent-update-model';
 import {agentUpdateAPIPath,agentUpdateRecord,agentUpdateReviewable,agentUpdateStageProgress} from './agent-update-progress';
 
 export default function AgentUpdateProgress({value,canApprove}:{value:unknown;canApprove:boolean}) {
  const {t}=useI18n(),parsed=agentUpdateRecord(value);
  const [record,setRecord]=useState<AgentUpdate|undefined>(parsed),[reviewed,setReviewed]=useState(false),[recoveryReview,setRecoveryReview]=useState(''),[busy,setBusy]=useState<''|'apply'|'cancel'|'reconcile'|'recover'>(''),[error,setError]=useState('');
+ const [rolloutOpen,setRolloutOpen]=useState(false);
  useEffect(()=>{setRecord(parsed);setReviewed(false);setRecoveryReview('');setError('')},[parsed?.id]);
  const recordStatus=record?.status,recordID=record?.id,machineID=record?.machine_id,path=record?agentUpdateAPIPath(record):'';
  useEffect(()=>{
@@ -116,6 +118,10 @@ export default function AgentUpdateProgress({value,canApprove}:{value:unknown;ca
         <Popconfirm title={t('取消这个尚未执行的更新计划？','Cancel this unexecuted Agent update plan?')} description={t('取消后需要重新准备。','A new plan is required afterwards.')} okText={t('确认取消','Confirm cancellation')} cancelText={t('返回','Back')} onConfirm={()=>void cancel()}><Button size="small" disabled={!!busy} loading={busy==='cancel'}>{t('取消计划','Cancel plan')}</Button></Popconfirm>
       </div>
     </div>}
+    {canApprove&&record.rollout_id&&record.status==='awaiting_approval'&&
+      <Button size="small" onClick={()=>setRolloutOpen(true)}>{t('审阅升级批次','Review upgrade rollout')}</Button>}
+    {rolloutOpen&&record.rollout_id&&<MachineAgentRolloutDialog existingID={record.rollout_id} onClose={()=>setRolloutOpen(false)}
+      onRefresh={async()=>setRecord(await readOriginal())} renderHostReview={update=><AgentUpdateProgress value={update} canApprove={canApprove}/>}/>}
     {(error||record.error)&&<div className="lm-update-error">{error||record.error}</div>}
     {record.status==='failed'&&<span className="lm-update-note">{t('在技术详情查看最后阶段和主机状态。','Check the final stage and host state in technical details.')}</span>}
     <details className="lm-update-details">

@@ -461,6 +461,23 @@ test('host-management compatibility comes from a signed root observation, never 
  }finally{f.close()}
 });
 
+test('signed SSH heartbeat preserves a fresh resident collection status for the same activation',()=>{
+ const f=fixture();try{
+  const at=f.deps.now().toISOString();
+  const observation={state:'ok',attempted_at:at,last_success_at:at,error:'',queue_batches:0,queue_bytes:0};
+  f.heartbeat({application_observation:observation});
+  f.advance(10);
+  f.heartbeat();
+  assert.deepEqual(managedExecutorObservation(f.deps,'agent-host')?.application_observation,observation);
+  f.advance(120);
+  f.heartbeat();
+  assert.equal(managedExecutorObservation(f.deps,'agent-host')?.application_observation,undefined);
+  f.heartbeat({application_observation:{...observation,attempted_at:f.deps.now().toISOString()}});
+  f.heartbeat({activation_id:randomUUID()});
+  assert.equal(managedExecutorObservation(f.deps,'agent-host')?.application_observation,undefined);
+ }finally{f.db.close();}
+});
+
 test('registry secret uses the signed current lease, never the journal payload; revoked source still accepts final receipt',async()=>{
  const {createRegistryCredentialSchema}=await import('../src/ops/registry-credentials.js');
  const f=fixture();try{

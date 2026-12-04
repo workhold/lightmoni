@@ -39,6 +39,8 @@ const ACTIVE = [
   "verifying",
   "running",
 ];
+const activeStatesSQL = ACTIVE.map(state => `'${state}'`).join(",");
+const runListColumns = "id,resource_id,resource_revision,agent_id,action,state,result_json,job_id,actor,dedupe_key,created_at,updated_at";
 export const safeObject = (value: unknown): Record<string, any> => {
   if (
     !value ||
@@ -112,7 +114,10 @@ export class OperationsPlatformStore implements PlatformStore {
    agent_id TEXT NOT NULL,action TEXT NOT NULL,state TEXT NOT NULL,payload_cipher TEXT NOT NULL,result_json TEXT NOT NULL,
    job_id TEXT NOT NULL,actor TEXT NOT NULL,dedupe_key TEXT UNIQUE,created_at TEXT NOT NULL,updated_at TEXT NOT NULL);
    CREATE INDEX IF NOT EXISTS ops_platform_run_resource ON ops_platform_runs(resource_id,created_at);
+   CREATE INDEX IF NOT EXISTS ops_platform_run_created ON ops_platform_runs(created_at);
    CREATE INDEX IF NOT EXISTS ops_platform_run_job ON ops_platform_runs(job_id);
+   CREATE INDEX IF NOT EXISTS ops_registry_pending_read ON ops_platform_runs(resource_id,created_at,id)
+     WHERE action='registry.inspect' AND state IN (${activeStatesSQL});
    CREATE TABLE IF NOT EXISTS ops_platform_run_events(id TEXT PRIMARY KEY,run_id TEXT NOT NULL,resource_id TEXT NOT NULL,resource_kind TEXT NOT NULL,resource_revision INTEGER NOT NULL,sequence INTEGER NOT NULL,phase TEXT NOT NULL,state TEXT NOT NULL,detail_json TEXT NOT NULL,created_at TEXT NOT NULL,UNIQUE(run_id,sequence));
    CREATE INDEX IF NOT EXISTS ops_platform_run_event_sequence ON ops_platform_run_events(run_id,sequence);`);
     deps.db.exec(`CREATE TABLE IF NOT EXISTS ops_application_logos(resource_id TEXT PRIMARY KEY,revision INTEGER NOT NULL,content_base64 TEXT NOT NULL,sha256 TEXT NOT NULL,updated_by TEXT NOT NULL,updated_at TEXT NOT NULL);`);
@@ -501,16 +506,10 @@ export class OperationsPlatformStore implements PlatformStore {
     return this.runView(this.runRow(id));
   }
   actions(resourceID?: string) {
-    return (
-      resourceID
-        ? this.deps.db.all(
-            "SELECT * FROM ops_platform_runs WHERE resource_id=? ORDER BY created_at DESC,rowid DESC LIMIT 100",
-            resourceID,
-          )
-        : this.deps.db.all(
-            "SELECT * FROM ops_platform_runs ORDER BY created_at DESC,rowid DESC LIMIT 100",
-          )
-    ).map((r) => this.runView(r));
+    const scope = resourceID ? "WHERE resource_id=?" : "";
+    return this.deps.db.all(`SELECT ${runListColumns} FROM ops_platform_runs ${scope}
+      ORDER BY created_at DESC,rowid DESC LIMIT 100`, ...(resourceID ? [resourceID] : []))
+      .map(row => this.runView(row));
   }
   private duplicate(key?: string) {
     if (!key) return undefined;
@@ -777,14 +776,38 @@ export class OperationsPlatformStore implements PlatformStore {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
   }
-  private onJob(update: AgentJobUpdate) {
+  reconcileRegistryReads(resourceID: string) {
+    const { db } = this.deps;
+    if (!db.get("SELECT 1 FROM sqlite_master WHERE type='table' AND name='privileged_jobs'")) return;
+    const completed = db.all<{
+      id: string; job_id: string; agent_id: string; deployment_id: string;
+      phase: AgentJobUpdate['phase']; code: string; received_at: string;
+    }>(`SELECT r.id,r.job_id,r.agent_id,j.deployment_id,j.state AS phase,
+        COALESCE(json_extract(j.receipt_json,'$.code'),'') AS code,j.updated_at AS received_at
+      FROM ops_platform_runs AS r
+      JOIN agent_jobs AS j ON j.id=r.job_id AND j.agent_id=r.agent_id AND j.operation_id=r.id
+      JOIN privileged_jobs AS p ON p.id=j.id AND p.agent_id=j.agent_id AND p.state=j.state
+      WHERE r.resource_id=? AND r.action='registry.inspect' AND r.state IN (${activeStatesSQL})
+        AND j.execution_principal='privileged_executor' AND p.capability='operations.managed.v1'
+        AND j.deployment_id='platform-' || r.resource_id
+        AND json_extract(j.target_json,'$.operations_resource_id')=r.resource_id
+        AND j.state IN ('succeeded','failed','cancelled','unknown') AND json_extract(j.receipt_json,'$.state')=j.state
+      ORDER BY r.created_at,r.id LIMIT 20`, resourceID);
+    for (const row of completed) {
+      db.transaction(() => this.onJob({
+        operationID: row.id, jobID: row.job_id, agentID: row.agent_id,
+        deploymentID: row.deployment_id, phase: row.phase, code: row.code,
+      }, row.received_at));
+    }
+  }
+  private onJob(update: AgentJobUpdate, recoveredAt?: string) {
     const row = this.deps.db.get<any>(
       "SELECT * FROM ops_platform_runs WHERE id=? AND job_id=? AND agent_id=?",
       update.operationID,
       update.jobID,
       update.agentID,
     );
-    if (!row) return;
+    if (!row || (recoveredAt && !ACTIVE.includes(row.state))) return;
     const job = this.jobs.get(update.jobID);
     const result = cleanResult(
       job.receipt?.snapshot?.operations?.data ??
@@ -804,7 +827,7 @@ export class OperationsPlatformStore implements PlatformStore {
         ...result,
         ...(update.code ? { code: update.code } : {}),
       }),
-      this.at(),
+      recoveredAt ?? this.at(),
       row.id,
     );
     const payload = JSON.parse(this.deps.decrypt(row.payload_cipher));

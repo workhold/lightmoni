@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { attachmentMetadata, hydrateAttachments, parseAttachments } from "./attachments.js";
-import { sessionStatus } from "./session-status.js";
+import { sessionStatus, type SessionStatusEvent } from "./session-status.js";
 import type {
   Context,
   Dependencies,
@@ -56,9 +56,13 @@ import { CodeTaskService, type CodeTaskInput } from "./code.js";
 import type { ManagedMachineStore } from "../server/managed-machines.js";
 import { AlertCapabilities, AlertCapabilityError } from "../domains/alert-capabilities.js";
 import { AlertProposalService } from "./alert-proposals.js";
-import { alertTools } from "./alert-tools.js";
+import { alertTools, isAlertProposalTool } from "./alert-tools.js";
 import { operationTools } from "./operation-tools.js";
 import { TaskProposalService, taskTools } from "./task-tools.js";
+import { SSHCommandService, SSH_COMMAND_PROPOSAL_TOOL, omitSSHProposalScripts, sshCommandTools, sshProposalInputMetadata } from "./ssh-commands.js";
+import { PlatformPlans, PLATFORM_PROPOSAL_TOOL, omitPlatformProposalArguments, platformProposalInputMetadata, type PlatformAction } from "./platform-actions.js";
+import { hostOperationTools } from "./platform-operations.js";
+import { checkRequestOrigin, HTTPError } from "../shared/http.js";
 import type { CapabilityDispatcher } from "../capabilities/index.js";
 import type { TaskRunStore } from "../server/task-center.js";
 import type { OperationsStore } from "../operations/types.js";
@@ -85,6 +89,7 @@ export interface AssistantOptions {
   telemetry?: TelemetryService;
   capabilities?: CapabilityDispatcher;
   taskProposals?: TaskProposalService;
+  platformActions?: ReadonlyMap<string, PlatformAction>;
   instrumentationWorkspaceRoot?: string;
   instrumentationService?: InstrumentationService;
 }
@@ -180,6 +185,7 @@ export function registerAssistant(
             },
             error.status,
           );
+        else if (error instanceof HTTPError) ctx.json({ error: error.message }, error.status);
         else ctx.json({ error: fallback }, 500);
       }
     };
@@ -299,10 +305,15 @@ export function registerAssistant(
     ? options.alertProposals ?? new AlertProposalService(deps.db, options.alerts, deps.now, deps.encrypt, deps.decrypt)
     : undefined;
   const taskProposals = options.taskProposals ?? (options.taskCenter ? new TaskProposalService(deps, options.taskCenter) : undefined);
-  const tools =
+  const sshCommands = options.machines ? new SSHCommandService(deps, options.machines) : undefined;
+  const platformPlans = options.platformActions ? new PlatformPlans(deps, options.platformActions) : undefined;
+  const tools: Tool[] =
     options.tools ??
     [
       ...(options.operations ? operationTools(options.operations).filter(tool => !options.capabilities || !["list_operations_resources", "get_operations_run", "propose_operations_action"].includes(tool.name)) : []),
+      ...(sshCommands ? sshCommandTools(sshCommands) : []),
+      ...(options.machines?.hostOperations ? hostOperationTools(options.machines) : []),
+      ...(platformPlans?.tools() ?? []),
       ...(options.capabilities ? options.capabilities.assistantTools() : taskProposals ? taskTools(taskProposals) : []),
       ...monitoringTools(deps, {
         ...(options.telemetry ? { telemetry: options.telemetry } : {}),
@@ -319,7 +330,7 @@ export function registerAssistant(
         ...(instrumentation ? { instrumentation } : {}),
       }).filter(tool => !options.capabilities || !["list_tables", "describe_table", "run_query", "list_services", "get_service_deployment", "get_service_deployment_events", "propose_service_deployment", "list_managed_machines", "get_managed_machine", "get_agent_installation", "list_agent_releases", "get_agent_update", "propose_agent_install", "scan_sdk_instrumentation", "propose_sdk_instrumentation"].includes(tool.name)),
       ...(options.alerts && alertProposals
-        ? alertTools(options.alerts, alertProposals).filter(tool => !options.capabilities || !["list_alert_rules", "get_alert_rule", "list_alert_silences", "get_alert_silence", "list_alert_groups", "get_alert_proposal", "propose_alert_change"].includes(tool.name))
+        ? alertTools(options.alerts, alertProposals).filter(tool => !options.capabilities || !(isAlertProposalTool(tool.name) || ["list_alert_rules", "get_alert_rule", "list_alert_silences", "get_alert_silence", "list_alert_groups", "get_alert_proposal"].includes(tool.name)))
         : []),
     ];
   if (
@@ -371,6 +382,78 @@ export function registerAssistant(
     store.put(key(session.user_id, session.id), session);
   };
   const route = "/api/v1/assistant";
+  const humanSession = (ctx: Context, write = false) => {
+      admin(ctx);
+      const actor = deps.auth.user(ctx.req);
+      if (ctx.req.headers.authorization !== undefined ||
+          !ctx.req.headers.cookie?.split(";").some(part => part.trim().startsWith("lm_session=")) ||
+          actor?.id !== ctx.user.id || actor.role !== "admin")
+        throw new AssistantError(403, "human_admin_session_required");
+      if (write) {
+        try { checkRequestOrigin(ctx.req, deps.externalURL, true); }
+        catch (error) {
+          if (error instanceof HTTPError) throw new AssistantError(error.status, error.message);
+          throw error;
+        }
+      }
+      if (!store.hasRecord(key(ctx.user.id, ctx.params.id))) throw new AssistantError(404, "assistant session not found");
+      ctx.res.setHeader("Cache-Control", "no-store");
+  };
+  if (sshCommands) {
+    const commandRoute = route + "/sessions/:id/ssh-commands/:commandId";
+    const commandSession = humanSession;
+    deps.router.get(commandRoute, safe(ctx => {
+      commandSession(ctx);
+      ctx.json(sshCommands.review(ctx.user, ctx.params.id, ctx.params.commandId));
+    }, "cannot read SSH command"));
+    deps.router.get(commandRoute + "/output", safe(ctx => {
+      commandSession(ctx);
+      ctx.json(sshCommands.output(ctx.user, ctx.params.id, ctx.params.commandId));
+    }, "cannot read SSH command output"));
+    deps.router.post(commandRoute + "/apply", safe(async ctx => {
+      const input = await body(ctx, ["confirm", "expected_revision", "request_id"], 1024);
+      commandSession(ctx, true);
+      ctx.json(sshCommands.apply(ctx.user, ctx.params.id, ctx.params.commandId, input), 202);
+    }, "cannot approve SSH command"));
+    deps.router.post(commandRoute + "/cancel", safe(async ctx => {
+      await body(ctx, [], 1024);
+      commandSession(ctx, true);
+      ctx.json(sshCommands.cancel(ctx.user, ctx.params.id, ctx.params.commandId));
+    }, "cannot cancel SSH command"));
+    const batchRoute = route + "/sessions/:id/ssh-command-batches/:batchId";
+    deps.router.get(batchRoute, safe(ctx => {
+      commandSession(ctx);
+      ctx.json(sshCommands.reviewBatch(ctx.user, ctx.params.id, ctx.params.batchId));
+    }, "cannot read SSH command batch"));
+    deps.router.post(batchRoute + "/apply", safe(async ctx => {
+      const input = await body(ctx, ["confirm", "expected_revision", "request_id"], 1024);
+      commandSession(ctx, true);
+      ctx.json(sshCommands.applyBatch(ctx.user, ctx.params.id, ctx.params.batchId, input), 202);
+    }, "cannot approve SSH command batch"));
+    deps.router.post(batchRoute + "/cancel", safe(async ctx => {
+      await body(ctx, [], 1024);
+      commandSession(ctx, true);
+      ctx.json(sshCommands.cancelBatch(ctx.user, ctx.params.id, ctx.params.batchId));
+    }, "cannot cancel SSH command batch"));
+  }
+  if (platformPlans) {
+    const planRoute = route + "/sessions/:id/platform-plans/:planId";
+    deps.router.get(planRoute, safe(ctx => {
+      humanSession(ctx);
+      ctx.json(platformPlans.review(ctx.user, ctx.params.id, ctx.params.planId));
+    }, "cannot read platform plan"));
+    deps.router.post(planRoute + "/apply", safe(async ctx => {
+      const input = await body(ctx, ["confirm", "expected_revision", "request_id"], 1024);
+      humanSession(ctx, true);
+      if (active.has(key(ctx.user.id, ctx.params.id))) throw new AssistantError(409, "Wait for the current turn to finish.");
+      ctx.json(platformPlans.apply(ctx.user, ctx.params.id, ctx.params.planId, input), 202);
+    }, "cannot approve platform plan"));
+    deps.router.post(planRoute + "/cancel", safe(async ctx => {
+      await body(ctx, [], 1024);
+      humanSession(ctx, true);
+      ctx.json(platformPlans.cancel(ctx.user, ctx.params.id, ctx.params.planId));
+    }, "cannot cancel platform plan"));
+  }
   deps.router.get(route + "/task-proposals/:id", safe((ctx) => {
     admin(ctx);
     if (!taskProposals) throw new AssistantError(503, "任务中心尚未接入");
@@ -587,13 +670,18 @@ export function registerAssistant(
       });
     }, "cannot read assistant usage details"),
   );
-  const statusForSession = (ctx: Context, session: Session) => {
-    const currentReview = (event: Event): boolean | undefined => {
+  const statusForSession = (ctx: Context, session: { id: string; events: readonly SessionStatusEvent[] }) => {
+    const currentReview = (event: SessionStatusEvent): boolean | undefined => {
       const value = event.data.value;
       if (!value || typeof value !== "object") return;
       const proposalID = value.proposal?.id ?? value.id ?? value.run?.id;
       try {
-        if (event.data.tool === "propose_alert_change" && alertProposals && typeof value.proposal?.id === "string") {
+        if ((event.data.tool === SSH_COMMAND_PROPOSAL_TOOL || event.data.tool === "get_ssh_command") && sshCommands
+          && ctx.user.role === "admin" && typeof proposalID === "string") {
+          const command = sshCommands.get(ctx.user, session.id, proposalID);
+          return (command.batch_status ?? command.status) === "awaiting_approval" && Date.parse(command.expires_at) > deps.now().getTime();
+        }
+        if (isAlertProposalTool(event.data.tool) && alertProposals && typeof value.proposal?.id === "string") {
           const proposal = alertProposals.get(ctx.user, value.proposal.id);
           return proposal.status === "awaiting_approval" && Date.parse(proposal.expires_at) > deps.now().getTime();
         }
@@ -601,9 +689,21 @@ export function registerAssistant(
           return codeTasks.get(value.id, ctx.user)?.status === "awaiting_approval";
         if (event.data.tool === "propose_agent_install" && options.machines && typeof proposalID === "string")
           return options.machines.assistantDeployment(proposalID).status === "awaiting_approval";
-        if (event.data.tool === "propose_agent_update" && options.machines?.agentUpdates && typeof value.id === "string" && typeof value.machine_id === "string")
-          return options.machines.agentUpdates.assistantGet(value.machine_id, value.id).status === "awaiting_approval";
-        if (event.data.tool === "propose_agent_rollout" && options.machines?.agentUpdates?.assistantGetRollout && typeof proposalID === 'string')
+        if (["propose_agent_update", "get_agent_update"].includes(event.data.tool) && options.machines?.agentUpdates && typeof value.id === "string" && typeof value.machine_id === "string") {
+          const updates = options.machines.agentUpdates;
+          const update = updates.assistantGet(value.machine_id, value.id);
+          return update.status === "unknown" || (update.rollout_id ? updates.assistantGetRollout(update.rollout_id).status : update.status) === "awaiting_approval";
+        }
+        if ([PLATFORM_PROPOSAL_TOOL, "get_platform_plan"].includes(event.data.tool) && platformPlans && typeof proposalID === "string")
+          return ctx.user.role === "admin" && platformPlans.read(ctx.user, session.id, proposalID).status === "awaiting_approval";
+        if (["propose_agent_uninstall", "get_agent_uninstall"].includes(event.data.tool) && options.machines && typeof value.machine_id === "string" && typeof proposalID === "string")
+          return ctx.user.role === "admin" && ["awaiting_approval", "unknown"].includes(options.machines.hostOperations.getUninstallation(value.machine_id, proposalID).status);
+        if (event.data.tool === "get_agent_runtime_maintenance" && options.machines && ctx.user.role === "admin" &&
+            typeof value.maintenance?.id === "string" && typeof value.maintenance?.machine_id === "string") {
+          const { maintenance } = options.machines.assistantRuntimeMaintenance(value.maintenance.machine_id, ctx.user.id, value.maintenance.id);
+          return maintenance?.status === "awaiting_approval" || maintenance?.status === "unknown";
+        }
+        if (["propose_agent_rollout", "group_agent_upgrades"].includes(event.data.tool) && options.machines?.agentUpdates?.assistantGetRollout && typeof proposalID === 'string')
           return options.machines.agentUpdates.assistantGetRollout(proposalID).status === 'awaiting_approval';
         if (event.data.tool === "propose_service_deployment" && options.deployments && typeof proposalID === "string")
           return options.deployments.assistantDeployment(proposalID).status === "awaiting_approval";
@@ -628,7 +728,7 @@ export function registerAssistant(
       const rawOffset = ctx.url.searchParams.get('offset') ?? '0';
       if (!/^\d{1,6}$/.test(rawOffset)) throw new AssistantError(400, 'invalid session offset');
       const offset = Number(rawOffset);
-      const reads = store.sessions(`session/${ctx.user.id}/`, archived, offset, 201);
+      const reads = store.sessionSummaries(`session/${ctx.user.id}/`, archived, offset, 201);
       const items = reads.slice(0, 200)
         .map((s) => ({ ...s, category: s.category ?? "", status: statusForSession(ctx, s), messages: null, events: null }));
       ctx.json({ items, next_offset: reads.length > items.length ? offset + items.length : null });
@@ -785,6 +885,7 @@ export function registerAssistant(
           "cancel the running turn before deleting this conversation",
         );
       const value = session(ctx);
+      platformPlans?.deleteSession(ctx.user.id, value.id);
       store.delete(sessionKey);
       store.deletePrefix(`attachment/${ctx.user.id}/${value.id}/`);
       ctx.json({ deleted: true });
@@ -1180,6 +1281,9 @@ export function registerAssistant(
           turn,
           billing,
         );
+        const sshDrafts: string[] = [];
+        const agentUpgrades: {machine_id: string; update_id: string}[] = [];
+        let requestedRollout = false;
         const emit = (type: string, data: Record<string, any>): void => {
           resetIdle();
           lastFlow = performance.now();
@@ -1236,7 +1340,7 @@ export function registerAssistant(
           emit("turn.started", {});
           const base = structuredClone(value.messages);
           if (alertProposals) {
-            const calls = new Set(base.flatMap(message => message.tool_calls?.filter(call => call.function.name === "propose_alert_change").map(call => call.id) ?? []));
+            const calls = new Set(base.flatMap(message => message.tool_calls?.filter(call => isAlertProposalTool(call.function.name)).map(call => call.id) ?? []));
             for (const message of base) {
               if (message.role !== "tool" || !message.tool_call_id || !calls.has(message.tool_call_id)) continue;
               try {
@@ -1298,7 +1402,7 @@ export function registerAssistant(
               context: input.context,
               tools: tools
                 .filter(
-                  (tool) => tool.effect !== "code" || ctx.user.role === "admin",
+                  (tool) => !(tool.adminOnly || tool.effect === "code") || ctx.user.role === "admin",
                 )
                 .map(({ name, description, schema }) => ({
                   name,
@@ -1310,6 +1414,7 @@ export function registerAssistant(
             async (name, args) => {
               const tool = tools.find((t) => t.name === name);
               if (!tool) throw Error("this tool is not registered");
+              if (tool.adminOnly) admin(ctx);
               // A running tool counts as activity even when it stays silent,
               // so the idle deadline keeps being deferred until it returns.
               const toolWatchdog = setInterval(resetIdle, heartbeatMs);
@@ -1323,7 +1428,15 @@ export function registerAssistant(
                   validateCodeTaskInput(scoped);
                   return await tool.execute(scoped, signal, ctx.user, { session_id: value.id });
                 }
-                return await tool.execute(args, signal, ctx.user, { session_id: value.id });
+                if (tool.name === "propose_agent_update" && args?.action === "upgrade" && requestedRollout)
+                  throw new AssistantError(409, "Resolve the existing rollout or its reported blocker before proposing another upgrade.");
+                if (tool.name === "propose_agent_rollout" || tool.name === "group_agent_upgrades") requestedRollout = true;
+                const result = await tool.execute(args, signal, ctx.user, { session_id: value.id, turn_id: turn });
+                if (tool.name === SSH_COMMAND_PROPOSAL_TOOL && typeof result?.proposal?.id === "string")
+                  sshDrafts.push(result.proposal.id);
+                if (tool.name === "propose_agent_update" && result?.action === "upgrade" && typeof result.id === "string" && typeof result.machine_id === "string")
+                  agentUpgrades.push({machine_id: result.machine_id, update_id: result.id});
+                return result;
               } finally { clearInterval(toolWatchdog); }
             },
             async (frame) => {
@@ -1346,7 +1459,7 @@ export function registerAssistant(
                 if (checkpointCredential(messages, cfg.api_key || ""))
                   throw Error("model response contained protected credentials");
                 validateCheckpoint(messages, checkpointLength);
-                const combined = [...base, ...messages];
+                const combined = [...base, ...omitPlatformProposalArguments(omitSSHProposalScripts(messages))];
                 validateMetadata(combined);
                 value.messages = structuredClone(combined);
                 checkpointLength = messages.length;
@@ -1354,7 +1467,12 @@ export function registerAssistant(
               } else if (frame.type === "event") {
                 if (credential(frame.data, cfg.api_key || ""))
                   throw Error("model response contained protected credentials");
-                emit(frame.name!, frame.data || {});
+                const data = frame.data || {};
+                if (frame.name === "tool.call" && data.tool === SSH_COMMAND_PROPOSAL_TOOL)
+                  emit(frame.name, { ...data, input: sshProposalInputMetadata(data.input) });
+                else if (frame.name === "tool.call" && data.tool === PLATFORM_PROPOSAL_TOOL)
+                  emit(frame.name, { ...data, input: platformProposalInputMetadata(data.input) });
+                else emit(frame.name!, data);
               } else throw Error("unexpected assistant runtime event");
             },
           );
@@ -1399,7 +1517,24 @@ export function registerAssistant(
               error: description,
             });
           } catch {}
-        } else emit("turn.completed", {});
+        } else {
+          const batches: Record<string, unknown> = {};
+          if (sshDrafts.length > 1 && sshCommands) {
+            try { batches.ssh_batch = sshCommands.createBatch(ctx.user, value.id, sshDrafts); }
+            catch {
+              deps.logger.warn("Could not group assistant SSH command proposals");
+              batches.ssh_batch_error = true;
+            }
+          }
+          if (agentUpgrades.length > 1 && options.machines?.agentUpdates) {
+            try { batches.agent_rollout = options.machines.agentUpdates.assistantGroupUpgrades(agentUpgrades, ctx.user.id); }
+            catch {
+              deps.logger.warn("Could not group assistant Agent upgrade proposals");
+              batches.agent_rollout_error = true;
+            }
+          }
+          emit("turn.completed", batches);
+        }
         if (!ctx.res.writableEnded) ctx.res.end();
       } finally {
         if (heartbeat) clearInterval(heartbeat);
@@ -1414,6 +1549,8 @@ export function registerAssistant(
   return {
     start() {
       store.recover();
+      sshCommands?.start();
+      platformPlans?.start();
     },
     async close() {
       stopping = true;
@@ -1421,7 +1558,7 @@ export function registerAssistant(
       await Promise.all(
         [...active.values()]
           .map((r) => r.done)
-          .concat(codeTasks ? [codeTasks.close()] : []),
+          .concat(codeTasks ? [codeTasks.close()] : [], sshCommands ? [sshCommands.close()] : [], platformPlans ? [platformPlans.close()] : []),
       );
     },
   };

@@ -7,6 +7,7 @@ export interface AgentUpdateAssistantStore {
   assistantGet(machineID: string, updateID: string): any;
   assistantPlanRollout?(machineIDs: string[], actorID: string, signal: AbortSignal): Promise<any>;
   assistantGetRollout?(rolloutID: string): any;
+  assistantGroupUpgrades?(updates: {machine_id: string; update_id: string}[], actorID: string, requireAll?: boolean): {id: string; update_ids: string[]} | undefined;
 }
 const string = { type: "string" };
 const schema = (properties: Record<string, unknown>, required: string[] = []) => ({ type: "object", properties, required, additionalProperties: false });
@@ -22,7 +23,7 @@ export function agentUpdateTools(store: AgentUpdateAssistantStore): Tool[] {
     },
     {
       name: "propose_agent_update", effect: "draft",
-      description: "Prepare an Agent upgrade or rollback plan to approve with the card in this conversation. Waits up to 90 seconds for active work, then uses a fixed read-only SSH probe. Before every update batch or single upgrade, refresh list_agent_releases and use the host architecture and published SHA256. A rollback uses the retained previous release. If the digest changed, re-evaluate once; existing maintenance or host-task conflicts are not retryable. Use get_agent_update for existing or unknown records. Tell the administrator to review and confirm in this conversation. The link is the original audit record.",
+      description: "Prepare an Agent upgrade or rollback on one registered host. For an upgrade request covering several hosts, use propose_agent_rollout once for the entire request. Do not split a blocked rollout into individual plans. Before every update batch or single upgrade, refresh list_agent_releases and use the host architecture and published SHA256. Preparation waits up to 90 seconds for active work and uses a fixed read-only SSH probe. A changed digest can be re-evaluated once. The existing maintenance or host-task conflicts are not retryable. On agent_runtime_maintenance_pending, call get_agent_runtime_maintenance for the reported host. Use get_agent_update for existing upgrade or rollback records. Direct the administrator to the review card in this conversation.",
       schema: schema({ machine_id: string, action: { type: "string", enum: ["upgrade", "rollback"] }, target_sha256: { type: "string", pattern: "^[a-f0-9]{64}$" }, credential_id: string }, ["machine_id", "action"]),
       execute: async (input, signal, user) => {
         admin(user); object(input, ["machine_id", "action", "target_sha256", "credential_id"], ["machine_id", "action"]);
@@ -44,7 +45,7 @@ export function agentUpdateTools(store: AgentUpdateAssistantStore): Tool[] {
     ...(store.assistantPlanRollout && store.assistantGetRollout ? [
       {
         name: 'propose_agent_rollout', effect: 'draft' as const,
-        description: 'Prepare the latest compatible Agent release for a named set of registered hosts. The center pins the per-host architecture and SHA256 after fixed read-only preflights. The saved batch is reviewed and confirmed in this conversation before it can run.',
+        description: 'Prepare one batch for all registered hosts in the upgrade request. The center pins each compatible release architecture and SHA256 after fixed read-only preflights. The administrator reviews the batch and confirms it once in this conversation. A blocked preflight identifies the affected machine. Keep the requested cohort intact unless the user asks to change it.',
         schema: schema({machine_ids:{type:'array',items:string,minItems:1,maxItems:20,uniqueItems:true}},['machine_ids']),
         execute: async (input: any, signal: AbortSignal, user?: {id:string;role:string}) => {
           admin(user); object(input,['machine_ids'],['machine_ids']);
@@ -61,5 +62,24 @@ export function agentUpdateTools(store: AgentUpdateAssistantStore): Tool[] {
         },
       },
     ] : []),
+    ...(store.assistantGroupUpgrades ? [{
+      name: "group_agent_upgrades", effect: "draft" as const,
+      description: "When the user explicitly asks to consolidate existing pending Agent upgrades, group the exact existing plan IDs into one review batch without rerunning preflights. Resolve each original plan with get_agent_update first. This tool only prepares the batch.",
+      schema: schema({updates:{type:"array",minItems:2,maxItems:20,uniqueItems:true,
+        items:schema({machine_id:string,update_id:string},["machine_id","update_id"])}},["updates"]),
+      execute: async (input: any, signal: AbortSignal, user?: {id:string;role:string}) => {
+        admin(user); object(input, ["updates"], ["updates"]);
+        if (!Array.isArray(input.updates) || input.updates.length < 2 || input.updates.length > 20)
+          throw Error("select 2–20 existing upgrade plans");
+        const refs = input.updates.map((value: unknown) => {
+          const ref = object(value, ["machine_id","update_id"], ["machine_id","update_id"]);
+          return {machine_id:text(ref.machine_id),update_id:text(ref.update_id)};
+        });
+        signal.throwIfAborted();
+        const batch = store.assistantGroupUpgrades!(refs, user!.id, true);
+        if (!batch) throw Error("no eligible upgrade batch");
+        return {...batch,status:"awaiting_approval"};
+      },
+    }] : []),
   ];
 }

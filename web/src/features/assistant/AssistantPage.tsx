@@ -26,6 +26,8 @@ import {agentUpdateToolValue} from './agent-update-progress';
 import AlertProposalProgress from './AlertProposalProgress';
 import TargetRepairProgress from './TargetRepairProgress';
 import NativeApproval, {nativeApprovalRef} from './NativeApproval';
+import PlatformPlanProgress, {platformPlanReference} from './PlatformPlanProgress';
+import SSHCommandProgress, {sshCommandRef, SSHCommandBatchProgress} from './SSHCommandProgress';
 import AssistantComposer, { type ComposerCommand, type ComposerInput } from './AssistantComposer';
 import type { AssistantConfig, AssistantContext, AssistantEvent, AssistantSession, Attachment, CodeTaskResult, DashboardDraft, DraftPanel, ToolTrace, TurnView } from './types';
 import './assistant.css';
@@ -109,9 +111,15 @@ function toolLabelMap(t:Translator=chinese): Record<string,string> {
     list_managed_machines:t("查询主机","Find managed hosts"),get_managed_machine:t("读取主机信息","Read managed host"),check_managed_machine_ssh:t("SSH 安装检查","SSH installation preflight"),propose_agent_install:t("准备 Agent 部署计划","Prepare Agent deployment plan"),get_agent_installation:t("核验 Agent 部署","Verify Agent deployment"),propose_agent_update:t("准备 Agent 更新计划","Prepare Agent update plan"),
     list_tables: t("读取数据表目录","Read table catalog"), describe_table: t("检查表结构","Inspect table schema"), run_query: t("执行 SQL 查询","Run SQL query"), draft_dashboard: t("生成大盘草稿","Generate dashboard draft"), code_task: t("执行代码任务","Run code task"),
     list_alert_rules: t("查询告警规则","Find alert rules"), get_alert_rule: t("读取告警规则","Read alert rule"), list_alert_silences: t("查询静默窗口","Find silence windows"), get_alert_silence: t("读取静默窗口","Read silence window"), list_alert_groups: t("查询告警组","Find alert groups"), get_alert_proposal: t("核验告警提案","Verify alert proposal"), propose_alert_change: t("准备告警变更","Prepare alert change"),
+    propose_service_silence: t('准备服务静默','Prepare service silence'),
+    propose_platform_changes: t('准备平台变更','Prepare platform changes'), get_platform_plan: t('读取平台变更回执','Read platform changes'),
+    get_host_operations: t('读取主机运维状态','Read host operations'),
+    propose_agent_uninstall: t('准备 Agent 卸载','Prepare Agent uninstall'), get_agent_uninstall: t('读取 Agent 卸载','Read Agent uninstall'),
     list_services:t('查询服务目录','Find services'),list_service_details:t('读取服务目标和制品','Read service targets and artifacts'),check_service_target:t('检查主机部署条件','Check host deployment prerequisites'),get_service_deployment:t('读取服务部署','Read service deployment'),get_service_deployment_events:t('读取部署事件','Read deployment events'),propose_service_deployment:t('准备服务部署计划','Prepare service deployment plan'),
     propose_service_target_repair:t('准备服务目标修正','Prepare service target repair'),get_service_target_repair:t('核对服务目标修正','Verify service target repair'),
     propose_agent_rollout:t('准备 Agent 升级批次','Prepare Agent upgrade rollout'),get_agent_rollout:t('读取 Agent 升级批次','Read Agent upgrade rollout'),
+    propose_ssh_command:t('准备 SSH 命令','Prepare SSH command'),get_ssh_command:t('读取 SSH 命令结果','Read SSH command result'), group_agent_upgrades:t('合并待审升级计划','Group pending Agent upgrades'),
+    diagnose_managed_machine_ssh:t('SSH 主机诊断','Diagnose host over SSH'),get_agent_runtime_maintenance:t('查询 Agent 运行权限维护','Read Agent runtime maintenance'),
     list_agent_releases:t('查询 Agent 版本','Find Agent releases'),get_agent_update:t('读取 Agent 更新','Read Agent update'),scan_sdk_instrumentation:t('扫描 SDK 插桩','Scan SDK instrumentation'),propose_sdk_instrumentation:t('准备 SDK 插桩方案','Prepare SDK instrumentation plan'),
     list_operations_resources:t('查询运维资源','Find operations resources'),get_operations_run:t('读取运维执行','Read operations run'),propose_operations_action:t('准备运维操作','Prepare operations action'),
     list_tasks:t('查询任务','Find tasks'),get_task:t('读取任务','Read task'),list_task_runs:t('查询任务执行','Find task runs'),get_task_run:t('读取任务执行','Read task run'),get_task_proposal:t('读取任务提案','Read task proposal'),propose_task_action:t('准备任务操作','Prepare task action'),
@@ -204,7 +212,10 @@ function CodeTaskProgress({ tool }: { tool: ToolTrace }) {
   </div>;
 }
 
-function ToolProgress({ turn, onDraft, canUseCodeTasks, canApproveAgentUpdate }: { turn: TurnView; onDraft: (draft: DashboardDraft, range?: TimeRange) => void; canUseCodeTasks: boolean; canApproveAgentUpdate: boolean }) {
+type ToolProgressProps = { turn: TurnView; onDraft: (draft: DashboardDraft, range?: TimeRange) => void;
+  canUseCodeTasks: boolean; canApproveAgentUpdate: boolean; onShareSSH: (sessionID: string, message: string) => void };
+
+function ToolProgress({ turn, onDraft, canUseCodeTasks, canApproveAgentUpdate, onShareSSH }: ToolProgressProps) {
  const {language,t}=useI18n();
  const navigate=useNavigate();
 
@@ -212,13 +223,20 @@ function ToolProgress({ turn, onDraft, canUseCodeTasks, canApproveAgentUpdate }:
   if (!tools.length) return null;
   return <div className="lm-assistant-tools">{tools.map(tool => {
     if (tool.name === 'code_task') return <CodeTaskProgress key={tool.callId} tool={tool} />;
-    if (tool.name === 'propose_alert_change') return <AlertProposalProgress key={tool.callId} tool={tool} />;
+    if (['propose_alert_change', 'propose_service_silence'].includes(tool.name)) return <AlertProposalProgress key={tool.callId} tool={tool} />;
+    const platform = tool.status==='success' ? platformPlanReference(tool.name,tool.result) : undefined;
+    if (platform&&canApproveAgentUpdate)
+      return <PlatformPlanProgress key={tool.callId} reference={platform} approvalDeferred={turn.status==='running'}/>;
     if (['propose_service_target_repair', 'get_service_target_repair'].includes(tool.name) && tool.status === 'success')
       return <TargetRepairProgress key={tool.callId} tool={tool} canApprove={canApproveAgentUpdate}/>;
     const agentUpdate = agentUpdateToolValue(tool.name, tool.result);
-    if (agentUpdate) return <AgentUpdateProgress key={tool.callId} value={agentUpdate} canApprove={canApproveAgentUpdate} />;
+    if (agentUpdate) return <AgentUpdateProgress key={tool.callId} value={agentUpdate}
+      canApprove={canApproveAgentUpdate&&(turn.status!=='running'||tool.name!=='propose_agent_update'||agentUpdate.action!=='upgrade')} />;
     const native = tool.status==='success' ? nativeApprovalRef(tool.name,tool.result) : undefined;
     if (native && canApproveAgentUpdate) return <NativeApproval key={tool.callId} reference={native} canApprove/>;
+    const sshCommand = tool.status==='success' ? sshCommandRef(tool.name,tool.result) : undefined;
+    if (sshCommand && canApproveAgentUpdate) return <SSHCommandProgress key={tool.callId} reference={sshCommand} onShare={onShareSSH}
+      approvalDeferred={turn.status==='running'&&tool.name==='propose_ssh_command'}/>;
     const result = tool.result as { draft?: DashboardDraft; error?: string;id?:string;machine_id?:string;status?:string;review_url?:string } | undefined;
     const input=tool.input as {machine_id?:string;sql?:string} | undefined;
     const badges=toolSummary(tool.name,tool.result,t);
@@ -234,7 +252,7 @@ function reviewRequired(value:unknown,depth=0):boolean{
   return record.status==='awaiting_approval'||record.state==='awaiting_approval'||['proposal','plan','run','deployment','rollout','result'].some(key=>reviewRequired(record[key],depth+1));
 }
 
-function ToolActivity({turn,onDraft,canUseCodeTasks,canApproveAgentUpdate}:{turn:TurnView;onDraft:(draft:DashboardDraft,range?:TimeRange)=>void;canUseCodeTasks:boolean;canApproveAgentUpdate:boolean}){
+function ToolActivity({turn,onDraft,canUseCodeTasks,canApproveAgentUpdate,onShareSSH}:ToolProgressProps){
   const {t}=useI18n();
   const [manual,setManual]=useState<boolean>();
   const [now,setNow]=useState(()=>Date.now());
@@ -244,9 +262,20 @@ function ToolActivity({turn,onDraft,canUseCodeTasks,canApproveAgentUpdate}:{turn
     const timer=window.setInterval(()=>setNow(Date.now()),1000);
     return()=>window.clearInterval(timer);
   },[running]);
-  if(!turn.tools.length)return null;
-  const inline=turn.tools.filter(tool=>!!agentUpdateToolValue(tool.name,tool.result) || canApproveAgentUpdate&&tool.status==='success'&&!!nativeApprovalRef(tool.name,tool.result));
-  const traces=turn.tools.filter(tool=>!inline.includes(tool));
+  if(!turn.tools.length&&!turn.sshBatch&&!turn.agentRollout)return null;
+  const seenPlatformPlans=new Set<string>();
+  const tools=turn.tools.filter(tool=>{
+    if(!canApproveAgentUpdate)return true;
+    const ssh=sshCommandRef(tool.name,tool.result),agent=agentUpdateToolValue(tool.name,tool.result);
+    const platform=platformPlanReference(tool.name,tool.result);
+    if(platform&&tool.status==='success') {
+      if(seenPlatformPlans.has(platform.id))return false;
+      seenPlatformPlans.add(platform.id);
+    }
+    return !(ssh&&turn.sshBatch?.command_ids.includes(ssh.id)||agent&&turn.agentRollout?.update_ids.includes(agent.id));
+  });
+  const inline=tools.filter(tool=>!!agentUpdateToolValue(tool.name,tool.result) || canApproveAgentUpdate&&tool.status==='success'&&!!(nativeApprovalRef(tool.name,tool.result)||sshCommandRef(tool.name,tool.result)||platformPlanReference(tool.name,tool.result)));
+  const traces=tools.filter(tool=>!inline.includes(tool));
   const attention=traces.some(tool=>(tool.name==='draft_dashboard'&&!!(tool.result as {draft?:unknown}|undefined)?.draft)||reviewRequired(tool.result));
   const failedStep=traces.some(tool=>tool.status==='error');
   const open=manual??(turn.status==='running'||turn.status==='failed'||attention);
@@ -254,8 +283,11 @@ function ToolActivity({turn,onDraft,canUseCodeTasks,canApproveAgentUpdate}:{turn
   const count=traces.length;
   const label=running?t(`正在执行 ${count} 项操作`,`Working on ${count} steps`):attention?t(`${count} 项操作需要查看`,`${count} steps need review`):failedStep||turn.status==='failed'?t(`${count} 项操作 · 含失败`,`${count} steps · includes a failure`):t(`已完成 ${count} 项操作`,`Completed ${count} steps`);
   return <>
-    {!!inline.length&&<ToolProgress turn={{...turn,tools:inline}} onDraft={onDraft} canUseCodeTasks={canUseCodeTasks} canApproveAgentUpdate={canApproveAgentUpdate}/>}
-    {!!count&&<div className="lm-assistant-activity"><button type="button" className="lm-assistant-activity-trigger" aria-expanded={open} onClick={()=>setManual(!open)}><span className={`lm-assistant-activity-indicator ${failedStep?'failed':turn.status}`} aria-hidden="true"/><span>{label}</span>{elapsed&&<span className="lm-assistant-activity-elapsed">{elapsed}</span>}<span className="lm-assistant-activity-chevron" aria-hidden="true">⌄</span></button>{open&&<div className="lm-assistant-activity-content">{running&&<ol className="lm-assistant-tool-rows" aria-label={t('工具执行进度','Tool progress')}>{traces.map(tool=><li key={tool.callId} className={`lm-assistant-tool-row ${tool.status}`}><span className={`lm-assistant-tool-dot ${tool.status}`} aria-hidden="true"/><span className="lm-assistant-tool-row-name">{toolLabel(tool.name,t)}</span><span className="lm-assistant-tool-row-elapsed">{formatElapsed(tool.startedAt,tool.endedAt,now)}</span></li>)}</ol>}<ToolProgress turn={{...turn,tools:traces}} onDraft={onDraft} canUseCodeTasks={canUseCodeTasks} canApproveAgentUpdate={canApproveAgentUpdate}/></div>}</div>}
+    {canApproveAgentUpdate&&turn.sshBatch&&<SSHCommandBatchProgress reference={turn.sshBatch} onShare={onShareSSH}/>}
+    {canApproveAgentUpdate&&turn.agentRollout&&<NativeApproval reference={{kind:'rollout',id:turn.agentRollout.id}} canApprove/>}
+    {canApproveAgentUpdate&&turn.batchError&&<Alert type="warning" showIcon title={t('批次未能合并，请先核对现有草稿','The batch could not be grouped. Check the existing drafts.')}/>}
+    {!!inline.length&&<ToolProgress turn={{...turn,tools:inline}} onDraft={onDraft} canUseCodeTasks={canUseCodeTasks} canApproveAgentUpdate={canApproveAgentUpdate} onShareSSH={onShareSSH}/>}
+    {!!count&&<div className="lm-assistant-activity"><button type="button" className="lm-assistant-activity-trigger" aria-expanded={open} onClick={()=>setManual(!open)}><span className={`lm-assistant-activity-indicator ${failedStep?'failed':turn.status}`} aria-hidden="true"/><span>{label}</span>{elapsed&&<span className="lm-assistant-activity-elapsed">{elapsed}</span>}<span className="lm-assistant-activity-chevron" aria-hidden="true">⌄</span></button>{open&&<div className="lm-assistant-activity-content">{running&&<ol className="lm-assistant-tool-rows" aria-label={t('工具执行进度','Tool progress')}>{traces.map(tool=><li key={tool.callId} className={`lm-assistant-tool-row ${tool.status}`}><span className={`lm-assistant-tool-dot ${tool.status}`} aria-hidden="true"/><span className="lm-assistant-tool-row-name">{toolLabel(tool.name,t)}</span><span className="lm-assistant-tool-row-elapsed">{formatElapsed(tool.startedAt,tool.endedAt,now)}</span></li>)}</ol>}<ToolProgress turn={{...turn,tools:traces}} onDraft={onDraft} canUseCodeTasks={canUseCodeTasks} canApproveAgentUpdate={canApproveAgentUpdate} onShareSSH={onShareSSH}/></div>}</div>}
   </>;
 }
 
@@ -1184,7 +1216,8 @@ export function AssistantPanel({ compact = false, initialContext, initialPrompt,
                     <div className="lm-assistant-reply-body">
                       {turn.compacting && turn.status === 'running' && <div className="lm-assistant-run-meta" role="status">{t('正在整理较早的对话…', 'Summarizing earlier conversation…')}</div>}
                       {turn.compacted && <div className="lm-assistant-run-meta">{turn.degraded ? t('历史整理已降级，原始记录仍保留', 'History summary degraded; original records are retained') : t('较早的对话已整理，原始记录仍保留', 'Earlier conversation summarized; original records are retained')}</div>}
-                      <ToolActivity turn={turn} onDraft={openDraft} canUseCodeTasks={user?.role === 'admin'} canApproveAgentUpdate={user?.role === 'admin'} />
+                      <ToolActivity turn={turn} onDraft={openDraft} canUseCodeTasks={user?.role === 'admin'} canApproveAgentUpdate={user?.role === 'admin'}
+                        onShareSSH={(ownerSession, excerpt)=>{if(selectedSession.current===ownerSession)insertPrompt(excerpt);}} />
                       {turn.answer && <Answer text={turn.answer} streaming={turn.status === 'running' && busy} onSQL={onSQL} />}
                       {turn.error && <Alert type={turn.status === 'cancelled' ? 'info' : 'error'} title={turn.error} showIcon />}
                       {turn.status !== 'running' && (turn.answer || turn.usage || turn.compactionUsage) && <div className="lm-assistant-reply-actions">

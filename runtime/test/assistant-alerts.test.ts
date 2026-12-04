@@ -221,7 +221,7 @@ test("silence previews preserve schedule and ID across approval; updates and end
 
 test("alert tools bound reads and never expose an apply or arbitrary API tool", async t => {
   const f = await fixture(t), tools = alertTools(f.caps, f.service);
-  assert.deepEqual(tools.map(t => t.name), ["list_alert_rules", "get_alert_rule", "list_alert_silences", "get_alert_silence", "list_alert_groups", "get_alert_proposal", "propose_alert_change"]);
+  assert.deepEqual(tools.map(t => t.name), ["list_alert_rules", "get_alert_rule", "list_alert_silences", "get_alert_silence", "list_alert_groups", "get_alert_proposal", "propose_alert_change", "propose_service_silence"]);
   const list = tools[0]!;
   const read = await list.execute({ limit: 1 }, signal(), f.user);
   assert.equal(read.items[0].id, f.saved.id);

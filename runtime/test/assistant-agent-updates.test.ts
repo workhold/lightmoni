@@ -52,3 +52,25 @@ test('assistant rollout tools read and prepare records without exposing any appr
   assert.deepEqual(await read.execute({rollout_id:prepared.id},signal,actor),prepared);
   await assert.rejects(plan.execute({machine_ids:['m1'],confirm:true},signal,actor),/invalid input/);
 });
+
+test("explicit grouping accepts only references to the existing Agent upgrade drafts", async () => {
+  const refs = [{machine_id:"m1",update_id:"u1"},{machine_id:"m2",update_id:"u2"}];
+  let called = false;
+  const store: AgentUpdateAssistantStore = {
+    listReleases: () => [], assistantPlan: async () => ({}), assistantGet: () => ({}),
+    assistantGroupUpgrades: (updates, actor, requireAll) => {
+      assert.deepEqual(updates, refs);
+      assert.equal(actor,"alice");
+      assert.equal(requireAll,true);
+      called = true;
+      return {id:"batch-1",update_ids:["u1","u2"]};
+    },
+  };
+  const tool=agentUpdateTools(store).find(candidate=>candidate.name==="group_agent_upgrades")!;
+  const actor={id:"alice",role:"admin"}, signal=new AbortController().signal;
+  assert.equal(tool.effect,"draft");
+  await assert.rejects(tool.execute({updates:refs,confirm:true},signal,actor),/invalid input/);
+  await assert.rejects(tool.execute({updates:refs},signal,{...actor,role:"member"}),/administrator required/);
+  assert.equal(called,false);
+  assert.deepEqual(await tool.execute({updates:refs},signal,actor),{id:"batch-1",update_ids:["u1","u2"],status:"awaiting_approval"});
+});

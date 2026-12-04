@@ -2,7 +2,7 @@ import { ordinaryReadOnlyJob } from "../shared/ordinary-agent-jobs.js";
 import { supportsSSHOnce } from '../shared/ssh-once-readiness.js';
 import { assertNoDockerInstallation, pendingDockerInstallation } from './machine-docker-guard.js';
 import { id, token } from "../shared/crypto.js";
-import { dockerJobAction, dockerReceipt, safeDockerCode } from '../shared/docker-jobs.js';
+import { dockerJobAction, dockerJobTargetSQL, dockerReceipt, safeDockerCode } from '../shared/docker-jobs.js';
 import {hostDockerJobAction,hostDockerCode,hostDockerReadOnly,hostDockerReceipt,hostDockerBatchProgress} from '../shared/host-docker.js';
 import { fail, HTTPError } from "../shared/http.js";
 import type { Context, Dependencies, Handler, Module } from "../shared/types.js";
@@ -225,6 +225,8 @@ export function registerAgentJobs(
     CREATE INDEX IF NOT EXISTS agent_jobs_queued_expiry ON agent_jobs(expires_at,id) WHERE state='queued';
     CREATE INDEX IF NOT EXISTS agent_jobs_lease_expiry ON agent_jobs(lease_expires_at,id)
       WHERE state IN ('leased','accepted','preflighting','staging','activating','verifying') AND lease_expires_at<>'';
+    CREATE INDEX IF NOT EXISTS agent_jobs_docker_latest ON agent_jobs(agent_id,created_at DESC) WHERE ${dockerJobTargetSQL};
+    CREATE INDEX IF NOT EXISTS agent_jobs_docker_completed ON agent_jobs(agent_id,updated_at DESC) WHERE ${dockerJobTargetSQL} AND state='succeeded';
     CREATE TABLE IF NOT EXISTS agent_job_events(
       job_id TEXT NOT NULL REFERENCES agent_jobs(id) ON DELETE CASCADE,
       sequence INTEGER NOT NULL,

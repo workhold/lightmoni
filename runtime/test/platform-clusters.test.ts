@@ -51,6 +51,26 @@ test('system registry registration can be deleted after uninstall and cache refe
  const deleted=await f.req('/resources/'+a.id,'DELETE',{revision:a.revision});
  assert.equal(deleted.status,200,JSON.stringify(deleted.body));assert.equal((await f.req('/private-registry')).body.application,null);
 });
+test('operation history keeps its scope, limit and insertion order for equal timestamps', async t => {
+  const f = await fixture(t);
+  const at = '2026-01-01T00:00:00.000Z';
+  f.db.transaction(() => {
+    for (let i = 0; i < 104; i++) {
+      f.db.run(`INSERT INTO ops_platform_runs(id,resource_id,resource_revision,agent_id,action,state,payload_cipher,result_json,job_id,actor,created_at,updated_at)
+        VALUES(?,?,1,'a','inspect','succeeded','private payload',?,'','admin',?,?)`,
+      `run-${i}`, i % 2 === 0 ? 'first' : 'second', JSON.stringify({ count: i, password: 'fixture' }), at, at);
+    }
+  });
+  const overview = (await f.req('/overview')).body.runs;
+  const latest = (await f.req('/runs')).body.runs;
+  const scoped = (await f.req('/runs?resource_id=first')).body.runs;
+  assert.deepEqual(overview, latest);
+  assert.deepEqual(latest.map((run: any) => run.id), Array.from({ length: 100 }, (_, i) => `run-${103 - i}`));
+  assert.deepEqual(scoped.map((run: any) => run.id), Array.from({ length: 52 }, (_, i) => `run-${102 - 2 * i}`));
+  assert.equal(latest[0].payload_cipher, undefined);
+  assert.deepEqual(latest[0].result, { count: 103, password: '[redacted]' });
+});
+
 async function fixture(t: any, fetcher?: typeof fetch, reconciliationEnabled=false) {
   const db = new DB(":memory:");
   db.exec(
@@ -2494,6 +2514,121 @@ test('registry content requires admin, a registered deployment and the new execu
  const r=await f.req('/private-registry/images/query','POST',{cluster_id:f.c.id,endpoint:'http://attacker',repository:'team/api'});assert.equal(r.status,202);
  const {payload}=f.finish('a',{repository:'team/api',versions:[],next:null});assert.equal(payload.resource.config.task,'registry.inspect');assert.ok(payload.resource.config.endpoint.startsWith('http://10.0.0.1:'));assert.equal(payload.resource.config.repository,'team/api');
  f.db.run("UPDATE agents SET heartbeat='{}' WHERE id='a'");assert.equal((await f.req('/private-registry/images/query','POST',{cluster_id:f.c.id})).body.error,'registry_executor_upgrade_required');
+});
+const registryBrowseJobFixture="CREATE TABLE privileged_jobs(id TEXT PRIMARY KEY,agent_id TEXT,state TEXT,task_run_id TEXT,capability TEXT,resolved_at TEXT,resolved_by TEXT,resolution_reason TEXT)";
+test('registry browsing reuses signed results, coalesces refreshes and recovers after a read failure',async t=>{
+ const f=await registryContentFixture(t),path='/private-registry/images/browse',input={cluster_id:f.c.id};
+ const {tick}=createPrivateRegistryController(f.store,{} as any);
+ f.db.exec(registryBrowseJobFixture);
+ const browse=(extra={})=>f.req(path,'POST',{...input,...extra});
+ const signSuccess=(result:any)=>{
+  const {job}=f.finish('a',result);
+  f.db.run("INSERT INTO privileged_jobs(id,agent_id,state) VALUES(?,'a','succeeded')",job.id);
+ };
+ assert.equal((await f.req(path,'POST',input,'member')).status,403);
+ assert.equal((await browse({after:'v1'})).status,400);
+ const cold=(await f.req('/private-registry?view=images')).body;
+ assert.equal(cold.catalog_snapshot,null);
+ assert.equal(cold.deployments[0].cluster_revision,f.c.revision);
+ assert.equal(cold.deployments[0].machine_name,'Machine A');
+ assert.equal(f.store.actions(f.registry.id).filter(run=>run.action==='registry.inspect').length,0);
+ const {status,body:first}=await browse();assert.equal(status,200,JSON.stringify(first));
+ assert.equal(first.snapshot,null);
+ assert.equal((await browse()).body.run.id,first.run.id);
+ signSuccess({repositories:['team/api']});
+ const initial=(await f.req('/private-registry?view=images')).body;
+ assert.deepEqual(initial.catalog_snapshot.result.repositories,['team/api']);
+ assert.equal(f.store.actions(f.registry.id).filter(run=>run.action==='registry.inspect').length,1);
+ assert.deepEqual((await browse()).body.snapshot.result.repositories,['team/api']);
+ assert.equal((await browse()).body.run,null);
+ f.advance(5*60000);
+ f.heartbeat('a');
+ await tick();
+ const refresh=(await browse()).body;
+ assert.equal(refresh.snapshot.stale,true);
+ assert.ok(refresh.run);
+ f.finish('a',{code:'registry_request_failed'},'failed');
+ const failed=(await browse()).body;
+ assert.equal(failed.run,null);
+ assert.equal(failed.error,'registry_request_failed');
+ assert.deepEqual(failed.snapshot.result.repositories,['team/api']);
+ f.advance(30000);
+ await tick();
+ const retried=(await browse()).body;
+ assert.ok(retried.run);
+ assert.notEqual(retried.run.id,refresh.run.id);
+ signSuccess({repositories:['team/api','team/worker']});
+ const recovered=(await browse()).body;
+ assert.equal(recovered.error,'');
+ assert.equal(recovered.snapshot.stale,false);
+ assert.deepEqual(recovered.snapshot.result.repositories,['team/api','team/worker']);
+});
+test('registry background reconciliation restores signed reads and keeps their original completion time',async t=>{
+ const f=await registryContentFixture(t),{tick}=createPrivateRegistryController(f.store,{} as any);
+ f.db.exec(registryBrowseJobFixture);
+ const path='/private-registry/images/browse',input={cluster_id:f.c.id};
+ const {run}= (await f.req(path,'POST',input)).body;
+ const {job}=f.finish('a',{repositories:['team/api']});
+ const completedAt=f.store.action(run.id).updated_at;
+ f.db.run("UPDATE ops_platform_runs SET state='verifying',result_json='{}' WHERE id=?",run.id);
+ f.db.run("UPDATE agent_jobs SET execution_principal='privileged_executor' WHERE id=?",job.id);
+ f.db.run("INSERT INTO privileged_jobs(id,agent_id,state,capability) VALUES(?,'b','succeeded','operations.managed.v1')",job.id);
+
+ f.advance(4*60000);
+ f.heartbeat('a');
+ await tick();
+ assert.equal(f.store.action(run.id).state,'verifying');
+ assert.equal((await f.req(path,'POST',input)).body.snapshot,null);
+
+ f.db.run("UPDATE privileged_jobs SET agent_id='a' WHERE id=?",job.id);
+ await tick();
+ assert.equal(f.store.action(run.id).state,'succeeded');
+ const {snapshot,run:active}= (await f.req(path,'POST',input)).body;
+ assert.equal(active,null);
+ assert.equal(snapshot.observed_at,completedAt);
+ assert.equal(snapshot.stale,false);
+ assert.deepEqual(snapshot.result.repositories,['team/api']);
+
+ f.advance(60000);
+ await tick();
+ const refresh=(await f.req(path,'POST',input)).body;
+ assert.equal(refresh.snapshot.stale,true);
+ assert.ok(refresh.run);
+ assert.notEqual(refresh.run.id,run.id);
+ f.finish('a',{repositories:['team/api']});
+
+ const {status,body:cleanup}=await f.req('/private-registry/images/cleanup','POST',{...input,revision:f.registry.revision,confirmed:true});
+ assert.equal(status,202);
+ const cleanupJob=f.finish('a',{deleted:0}).job;
+ f.db.run("UPDATE ops_platform_runs SET state='verifying',result_json='{}' WHERE id=?",cleanup.id);
+ f.db.run("UPDATE agent_jobs SET execution_principal='privileged_executor' WHERE id=?",cleanupJob.id);
+ f.db.run("INSERT INTO privileged_jobs(id,agent_id,state,capability) VALUES(?,'a','succeeded','operations.managed.v1')",cleanupJob.id);
+ await tick();
+ assert.equal(f.store.action(cleanup.id).state,'verifying');
+});
+test('registry snapshot is scoped to page, current app references and the last cleanup',async t=>{
+ const f=await registryContentFixture(t),input={cluster_id:f.c.id,repository:'team/api'};
+ f.db.exec(registryBrowseJobFixture);
+ const browse=(extra={})=>f.req('/private-registry/images/browse','POST',{...input,...extra});
+ const complete=()=>{
+  const {job}=f.finish('a',{repository:input.repository,versions:[],next:'v1'});
+  f.db.run("INSERT INTO privileged_jobs(id,agent_id,state) VALUES(?,'a','succeeded')",job.id);
+ };
+ await browse();complete();
+ assert.ok((await browse()).body.snapshot);
+ assert.equal((await browse({after:'v1'})).body.snapshot,null);complete();
+ const endpoint=(await f.req('/private-registry')).body.deployments[0].endpoint;
+ f.app(f.c,{service_name:'api',image:new URL(endpoint).host+'/team/api:v1'});
+ assert.equal((await browse()).body.snapshot,null);
+ f.advance(1);complete();
+ f.advance(1);
+ const cleanup=await f.req('/private-registry/images/cleanup','POST',{cluster_id:f.c.id,revision:f.registry.revision,confirmed:true});
+ assert.equal(cleanup.status,202);
+ assert.equal((await f.req('/private-registry?view=images')).body.catalog_snapshot,null);
+ assert.equal((await browse()).body.error,'registry_cleanup_in_progress');
+ f.finish('a',{deleted:1});
+ f.advance(1);
+ assert.equal((await browse()).body.snapshot,null);
 });
 test('cleanup captures Compose and old observed references and freezes application writes until completion',async t=>{
  const f=await registryContentFixture(t),host=new URL((await f.req('/private-registry')).body.deployments[0].endpoint).host;

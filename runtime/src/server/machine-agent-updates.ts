@@ -5,7 +5,7 @@ import { createReadStream, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { pipeline } from "node:stream/promises";
 import { hash, id, token } from "../shared/crypto.js";
-import { fail, HTTPError } from "../shared/http.js";
+import { checkRequestOrigin, fail, HTTPError } from "../shared/http.js";
 import type { Context, Dependencies, Handler, Module } from "../shared/types.js";
 import { assertNoPendingMachineInstallation } from "./machine-installations-guard.js";
 import { assertNoPendingAgentRuntime } from "./machine-agent-runtime-guard.js";
@@ -29,6 +29,7 @@ export interface AgentUpdate {
   rollout_id: string; rollout_review_url: string; recovery_revision?:string; recovery_requires_verification?:boolean;
   events: {at:string;stage:string}[];
 }
+type UpgradeReference = { machine_id: string; update_id: string };
 interface RolloutView { id: string; status: string; target_sha256: string; acknowledged_json: string; items: { machine_id: string; machine_name: string; update_id: string; status: AgentUpdateStatus; update: AgentUpdate }[]; [key: string]: any }
 export interface AgentUpdateStore extends Module {
   listReleases(): AgentRelease[];
@@ -36,6 +37,7 @@ export interface AgentUpdateStore extends Module {
   assistantGet(machineID: string, operationID: string): AgentUpdate;
   assistantPlanRollout(machineIDs: string[], actorID: string, signal: AbortSignal): Promise<RolloutView>;
   assistantGetRollout(rolloutID: string): RolloutView;
+  assistantGroupUpgrades(updates: UpgradeReference[], actorID: string, requireAll?: boolean): {id: string; update_ids: string[]} | undefined;
   list(machineID: string): AgentUpdate[];
   pending(machineID: string): { id: string; status: AgentUpdateStatus } | undefined;
   assertFree(machineID: string): void;
@@ -78,13 +80,17 @@ export function createAgentUpdatesSchema(deps: Dependencies) {
   CREATE INDEX IF NOT EXISTS machine_agent_update_events_update ON machine_agent_update_events(update_id,sequence);
   CREATE TABLE IF NOT EXISTS agent_update_rollouts(
     id TEXT PRIMARY KEY,status TEXT NOT NULL,target_sha256 TEXT NOT NULL,created_at TEXT NOT NULL,
-    created_by TEXT NOT NULL,updated_at TEXT NOT NULL,error TEXT NOT NULL DEFAULT '',acknowledged_json TEXT NOT NULL DEFAULT '[]'
+    created_by TEXT NOT NULL,updated_at TEXT NOT NULL,error TEXT NOT NULL DEFAULT '',acknowledged_json TEXT NOT NULL DEFAULT '[]',
+    approved_at TEXT NOT NULL DEFAULT '',assistant_review INTEGER NOT NULL DEFAULT 0
   );
   CREATE TABLE IF NOT EXISTS agent_update_rollout_items(
     rollout_id TEXT NOT NULL REFERENCES agent_update_rollouts(id) ON DELETE CASCADE,
     machine_id TEXT NOT NULL,update_id TEXT NOT NULL,position INTEGER NOT NULL,
     PRIMARY KEY(rollout_id,machine_id),UNIQUE(update_id)
   );`);
+  const rolloutColumns = deps.db.all<{name: string}>("PRAGMA table_info(agent_update_rollouts)").map(column => column.name);
+  if (!rolloutColumns.includes("approved_at")) deps.db.exec("ALTER TABLE agent_update_rollouts ADD COLUMN approved_at TEXT NOT NULL DEFAULT ''");
+  if (!rolloutColumns.includes("assistant_review")) deps.db.exec("ALTER TABLE agent_update_rollouts ADD COLUMN assistant_review INTEGER NOT NULL DEFAULT 0");
   const interrupted=deps.db.all<{id:string}>("SELECT id FROM machine_agent_updates WHERE status IN ('running','verifying')");
   deps.db.run("UPDATE machine_agent_updates SET status='unknown',ticket_hash='',error=? WHERE status IN ('running','verifying')", "平台在 Agent 维护期间重启，请先只读核对；进程已停止时可审阅恢复，不会自动重放维护");
   for(const {id} of interrupted)deps.db.run("INSERT INTO machine_agent_update_events(update_id,at,stage) VALUES(?,?,?)",id,deps.now().toISOString(),"unknown");
@@ -301,7 +307,7 @@ export function registerMachineAgentUpdates(deps: Dependencies, access: AgentUpd
       return view(row(machine.id, operationID));
     } finally { preparation.release();if(laneHeld)access.busy.delete(machine.id); }
   };
-  const assertPlan = (operation: any, beforeStart = false, requireCredential = true) => {
+  const assertPlan = (operation: any, beforeStart = false, requireCredential = true, approvedAt = at()) => {
     const machine = access.get(operation.machine_id), body = JSON.parse(operation.plan_json);
     if (machine.agent_id !== operation.agent_id || access.revision(machine) !== body.target_revision) fail(409, "主机连接或 Agent 身份已变化，原维护计划不可执行");
     assertTarget(machine,body.force_unknown,beforeStart);
@@ -312,7 +318,7 @@ export function registerMachineAgentUpdates(deps: Dependencies, access: AgentUpd
       if (!helper || helper.id !== body.helper?.executor_id || helper.install_generation !== body.helper?.install_generation || helper.state !== "active")
         fail(409, "agent_update_helper_identity_changed");
     }
-    if (beforeStart && Date.parse(body.expires_at) <= deps.now().getTime()) fail(409, "维护计划已过期，请取消并重新生成");
+    if (beforeStart && !(Date.parse(body.expires_at) > Date.parse(approvedAt))) fail(409, "维护计划已过期，请取消并重新生成");
     return { machine: selected?.machine ?? machine, plan: body };
   };
   const heartbeat = (operation: any, remote: AgentUpdateRemoteStatus, target = true, observedBootID?: string) => {
@@ -438,13 +444,20 @@ export function registerMachineAgentUpdates(deps: Dependencies, access: AgentUpd
     const promise = observe(machineID, operationID, credentialID).finally(() => running.delete(operationID));
     running.set(operationID, promise);
   };
+  const requireRolloutApprover = (rollout: {assistant_review?: number}, actorID: string) => {
+    if (rollout.assistant_review && !db.get("SELECT 1 FROM users WHERE id=? AND role='admin' AND active=1", actorID))
+      fail(403, "human_admin_session_required");
+  };
   const apply = async (machineID: string, operationID: string, actorID: string, signal: AbortSignal, rolloutID?: string) => {
     access.idle(machineID);
     const membership = db.get<{rollout_id:string}>("SELECT rollout_id FROM agent_update_rollout_items WHERE update_id=?", operationID);
-    if (membership && (membership.rollout_id !== rolloutID || rolloutRow(rolloutID!).status !== "running")) fail(409, "此维护属于更新批次，请从批次审阅并按顺序执行");
+    const rollout = rolloutID ? rolloutRow(rolloutID) : undefined;
+    if (membership && (membership.rollout_id !== rolloutID || rollout?.status !== "running")) fail(409, "此维护属于更新批次，请从批次审阅并按顺序执行");
+    if (rollout) requireRolloutApprover(rollout, actorID);
+    const batchApproval = rollout ? String(rollout.approved_at) : undefined;
     const operation = row(machineID, operationID);
     if (operation.status !== "awaiting_approval") fail(409, "维护计划已执行或不可用，不能重复执行");
-    const { machine, plan: body } = assertPlan(operation, true), { credential } = access.credential(machineID, operation.credential_id);
+    const { machine, plan: body } = assertPlan(operation, true, true, batchApproval), { credential } = access.credential(machineID, operation.credential_id);
     for (const file of Object.values(body.files) as PinnedAgentFile[]) catalog.verify(file);
     holdLane(machineID);
     let dispatched = false, observing = false;
@@ -455,7 +468,13 @@ export function registerMachineAgentUpdates(deps: Dependencies, access: AgentUpd
       if (observed.service_active !== body.current.service_active) fail(409, "当前 Agent 服务运行状态已变化，请取消旧计划并重新审阅");
       if((observed.runtime_mode??'user')!==(body.runtime_mode??'user')||(observed.permission_generation??1)!==(body.permission_generation??1))fail(409,'Agent 运行账户或权限代次已变化，请重新审阅');
       if (operation.action === "rollback" && observed.previous?.fingerprint !== body.target.fingerprint) fail(409, "保留的回退发行已变化，请重新审阅");
-      assertPlan(operation, true); access.credential(machineID, credential.id);
+      if (rolloutID) {
+        signal.throwIfAborted();
+        const latest = rolloutRow(rolloutID);
+        if (latest.status !== "running" || latest.approved_at !== batchApproval) fail(409, "升级批次已暂停或取消");
+        requireRolloutApprover(latest, actorID);
+      }
+      assertPlan(operation, true, true, batchApproval); access.credential(machineID, credential.id);
       const downloadToken = "lm_update_" + token();
       const startDeadline = new Date(deps.now().getTime() + 180_000).toISOString();
       const request: AgentUpdateStartRequest = { operation_id: operation.id, expected_agent_id: operation.agent_id,
@@ -686,8 +705,42 @@ export function registerMachineAgentUpdates(deps: Dependencies, access: AgentUpd
     const value = db.get<any>("SELECT * FROM agent_update_rollouts WHERE id=?", rolloutID);
     if (!value) fail(404, "Agent 更新批次不存在"); return value;
   };
-  const rolloutView = (rolloutID: string): RolloutView => ({ ...rolloutRow(rolloutID), items: db.all<any>("SELECT i.*,m.name AS machine_name FROM agent_update_rollout_items i LEFT JOIN managed_machines m ON m.id=i.machine_id WHERE rollout_id=? ORDER BY position", rolloutID)
-    .map(item => { const update = view(row(item.machine_id, item.update_id)); return { machine_id: item.machine_id, machine_name: item.machine_name, update_id: item.update_id, status: update.status, update }; }) });
+  const rolloutView = (rolloutID: string): RolloutView => {
+    const { assistant_review, ...rollout } = rolloutRow(rolloutID);
+    const items = db.all<UpgradeReference & {machine_name: string}>(
+      "SELECT i.*,m.name AS machine_name FROM agent_update_rollout_items i LEFT JOIN managed_machines m ON m.id=i.machine_id WHERE rollout_id=? ORDER BY position",
+      rolloutID,
+    ).map(({machine_id, machine_name, update_id}) => {
+      const update = view(row(machine_id, update_id));
+      return {machine_id, machine_name, update_id, status: update.status, update};
+    });
+    const revision = assistant_review ? hash(JSON.stringify(items.map(item => [item.update_id, item.status, item.update.plan]))) : "";
+    return { ...rollout, items, ...(revision ? { review_revision: revision } : {}) };
+  };
+  const saveRollout = (rolloutID: string, operations: Pick<AgentUpdate, "machine_id" | "id">[], actorID: string, target: string, start: boolean, assistantReview: boolean) => {
+    const now = at();
+    db.run(`INSERT INTO agent_update_rollouts(id,status,target_sha256,created_at,created_by,updated_at,approved_at,assistant_review)
+      VALUES(?,?,?,?,?,?,?,?)`, rolloutID, start ? "running" : "awaiting_approval", target, now, actorID, now, start ? now : "", assistantReview);
+    operations.forEach((operation, position) => db.run("INSERT INTO agent_update_rollout_items(rollout_id,machine_id,update_id,position) VALUES(?,?,?,?)",
+      rolloutID, operation.machine_id, operation.id, position));
+  };
+  const assistantGroupUpgrades = (references: UpgradeReference[], actorID: string, requireAll = false) => db.transaction(() => {
+    const unique = [...new Map(references.map(ref => [ref.update_id, ref])).values()];
+    const operations = unique.map(ref => row(ref.machine_id, ref.update_id)).filter(operation =>
+      operation.status === "awaiting_approval" && operation.action === "upgrade" && operation.created_by === actorID &&
+      !db.get("SELECT 1 FROM agent_update_rollout_items WHERE update_id=?", operation.id),
+    );
+    if (requireAll) {
+      if (operations.length !== references.length) fail(409, "部分升级计划已执行、不可用或已加入批次，请先核对原记录");
+      for (const operation of operations) assertPlan(operation, true);
+    }
+    if (operations.length < 2) return;
+    if (operations.length > 20 || new Set(operations.map(operation => operation.machine_id)).size !== operations.length)
+      fail(400, "每批请选择 1–20 台不同主机");
+    const rolloutID = id();
+    saveRollout(rolloutID, operations, actorID, "", false, true);
+    return { id: rolloutID, update_ids: operations.map(operation => operation.id as string) };
+  });
   const runRollout = (rolloutID: string, actorID: string) => {
     if (rolloutWorkers.has(rolloutID)) return;
     const work = (async () => {
@@ -763,16 +816,20 @@ export function registerMachineAgentUpdates(deps: Dependencies, access: AgentUpd
     }
     const planned: AgentUpdate[] = [];
     const rolloutID = id();
+    const assistantReview = automatic && !start;
     try {
       for (const mid of input.machine_ids) {
-        planned.push(await plan(mid, { action: "upgrade", target_sha256: target || undefined, credential_id: input.credential_ids?.[mid] }, actor, signal, automatic ? "automatic" : "review"));
+        try {
+          planned.push(await plan(mid, { action: "upgrade", target_sha256: target || undefined, credential_id: input.credential_ids?.[mid] }, actor, signal, automatic ? "automatic" : "review"));
+        } catch (error) {
+          if (assistantReview && error instanceof HTTPError) fail(error.status, mid + " · " + error.message);
+          throw error;
+        }
       }
       signal.throwIfAborted();
       db.transaction(() => {
         if (start) for (const operation of planned) assertPlan(row(operation.machine_id, operation.id), true);
-        db.run("INSERT INTO agent_update_rollouts(id,status,target_sha256,created_at,created_by,updated_at) VALUES(?,?,?,?,?,?)",
-          rolloutID, start ? "running" : "awaiting_approval", target, at(), actor, at());
-        planned.forEach((operation, position) => db.run("INSERT INTO agent_update_rollout_items(rollout_id,machine_id,update_id,position) VALUES(?,?,?,?)", rolloutID, operation.machine_id, operation.id, position));
+        saveRollout(rolloutID, planned, actor, target, start, assistantReview);
       });
     } catch (error) {
       for (const operation of planned) {
@@ -798,9 +855,14 @@ export function registerMachineAgentUpdates(deps: Dependencies, access: AgentUpd
     ctx.json(await createRollout(input, ctx.user.id, ctx.signal, start, start), start ? 202 : 201);
   }));
   for (const action of ["apply", "resume", "pause", "cancel"] as const) router.post("/api/v1/agent-rollouts/:rolloutId/" + action, access.safe(async ctx => {
-    deps.auth.requireAdmin(ctx); const input = fields(await ctx.body(), ["apply", "resume"].includes(action) ? ["confirm"] : []);
+    deps.auth.requireAdmin(ctx); const input = fields(await ctx.body(), ["apply", "resume"].includes(action) ? ["confirm", "expected_revision"] : []);
     if (["apply", "resume"].includes(action) && input.confirm !== true) fail(400, "必须明确确认批次");
     const rollout = rolloutRow(ctx.params.rolloutId);
+    if (rollout.assistant_review) {
+      human(ctx);
+      checkRequestOrigin(ctx.req, deps.externalURL, true);
+      requireRolloutApprover(rollout, ctx.user.id);
+    }
     if (action === "cancel") {
       if (["succeeded", "failed"].includes(rollout.status)) fail(409, "已结束的批次不能取消");
       db.transaction(() => {
@@ -812,11 +874,20 @@ export function registerMachineAgentUpdates(deps: Dependencies, access: AgentUpd
       db.run("UPDATE agent_update_rollouts SET status='paused',updated_at=? WHERE id=?", at(), rollout.id);
     } else {
       if (rollout.status !== (action === "apply" ? "awaiting_approval" : "paused")) fail(409, "批次状态不允许此操作");
-      const items = rolloutView(rollout.id).items;
+      const current = rolloutView(rollout.id);
+      if (rollout.assistant_review && input.expected_revision !== current.review_revision) fail(409, "agent_rollout_plan_changed");
+      const items = current.items;
       if (items.some(item => ["unknown", "running", "verifying"].includes(item.status))) fail(409, "先核对正在运行或结果未知的主机");
       // Explicit resume acknowledges known failures, and continues only untouched plans.
-      for (const item of items.filter(item => item.status === "awaiting_approval")) { assertPlan(row(item.machine_id, item.update_id), true); access.credential(item.machine_id, item.update.plan.credential.id); }
-      db.run("UPDATE agent_update_rollouts SET status='running',updated_at=?,error='',acknowledged_json=? WHERE id=?", at(), JSON.stringify(items.filter(item => ["failed", "rolled_back"].includes(item.status)).map(item => item.update_id)), rollout.id);
+      const approvedAt = at();
+      const pinnedFiles = new Map<string,PinnedAgentFile>();
+      for (const item of items.filter(item => item.status === "awaiting_approval")) {
+        const {plan: reviewed} = assertPlan(row(item.machine_id, item.update_id), true, true, approvedAt);
+        for (const file of Object.values(reviewed.files) as PinnedAgentFile[]) pinnedFiles.set(file.sha256, file);
+      }
+      for (const file of pinnedFiles.values()) catalog.verify(file);
+      db.run("UPDATE agent_update_rollouts SET status='running',updated_at=?,approved_at=?,error='',acknowledged_json=? WHERE id=?",
+        approvedAt, approvedAt, JSON.stringify(items.filter(item => ["failed", "rolled_back"].includes(item.status)).map(item => item.update_id)), rollout.id);
       runRollout(rollout.id, ctx.user.id);
     }
     ctx.json(rolloutView(rollout.id), 202);
@@ -840,6 +911,7 @@ export function registerMachineAgentUpdates(deps: Dependencies, access: AgentUpd
   };
   return { listReleases: () => catalog.list(), assistantPlan: (machineID, input, actorID, signal) => plan(machineID, input, actorID, signal, "assistant"), assistantGet: (machineID, operationID) => view(row(machineID, operationID)),
     assistantPlanRollout: (machineIDs: string[], actorID: string, signal: AbortSignal) => createRollout({machine_ids:machineIDs},actorID,signal,true,false), assistantGetRollout: rolloutView,
+    assistantGroupUpgrades,
     list, pending, assertFree, machineState,
     async close() { controller.abort(); await Promise.allSettled([...running.values(), ...rolloutWorkers.values()]); } };
 }

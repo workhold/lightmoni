@@ -9,6 +9,7 @@ import type { AlertCapabilities } from "../domains/alert-capabilities.js";
 import { TelemetryService } from "../domains/telemetry.js";
 import { AlertReadService } from "../domains/alert-read.js";
 import { alertOperations, alertRuleProposalSchema, alertSilenceProposalSchema, type AlertProposalService } from "../assistant/alert-proposals.js";
+import { serviceSilenceTool } from "../assistant/alert-tools.js";
 import type { LogReadService } from "../domains/log-read.js";
 import type { TraceReadService } from "../domains/trace-read.js";
 import type { ServiceDeploymentStore } from "../server/service-deployments.js";
@@ -785,7 +786,10 @@ export class CapabilityDispatcher implements CapabilityDispatcherContract {
       list_agent_releases:"lightmoni_agent_releases_list",get_agent_update:"lightmoni_agent_updates_get",get_agent_installation:"lightmoni_agent_installations_get"};
     const hostAgent = Object.entries(hostAgentMap).filter(([,target])=>this.definitions.some(x=>x.name===target)).map(([name,target])=>{
       const d=this.definitions.find(x=>x.name===target)!;
-      return {name,description:d.description,schema:name==="get_managed_machine"?schema({machine_id:string},["machine_id"]):d.inputSchema,effect:"read" as const,execute:async(input:any,signal:AbortSignal,user?:{id:string;role:string},scope?:{session_id:string})=>{
+      const description = name === "get_agent_update"
+        ? "Read the original Agent upgrade or rollback receipt. Unknown needs verification. Direct the administrator to Verify outcome read-only in the inline card. The receipt link is for audit."
+        : d.description;
+      return {name,description,schema:name==="get_managed_machine"?schema({machine_id:string},["machine_id"]):d.inputSchema,effect:"read" as const,execute:async(input:any,signal:AbortSignal,user?:{id:string;role:string},scope?:{session_id:string})=>{
         if(!user)fail(401,"login_required");const p=this.authority.sessionPrincipal(user as User,"assistant");
         const v=await this.invoke(p,target,name==="get_managed_machine"?{id:input.machine_id}:input,{signal,session_id:scope?.session_id});
         if(name==="get_managed_machine")return v.data.machine;
@@ -825,7 +829,7 @@ export class CapabilityDispatcher implements CapabilityDispatcherContract {
       }}];
     })() : [];
     const old=taskTools(this.proposals).find(t=>t.name==="propose_task_action")!;
-    return [...shared,...telemetry,...alerts,...alertProposal,...logTrace,...deployments,...deploymentProposal,...operationReads,...operationProposal,...hostAgent,...agentInstallationProposal,...dashboardReads,...instrumentation,...instrumentationProposal,{...old,execute:async(input:any,signal:AbortSignal,user?:{id:string;role:string},scope?:{session_id:string})=>{
+    return [...shared,...telemetry,...alerts,...alertProposal,...alertProposal.map(serviceSilenceTool),...logTrace,...deployments,...deploymentProposal,...operationReads,...operationProposal,...hostAgent,...agentInstallationProposal,...dashboardReads,...instrumentation,...instrumentationProposal,{...old,execute:async(input:any,signal:AbortSignal,user?:{id:string;role:string},scope?:{session_id:string})=>{
       if(!user)fail(401,"login_required");
       const p=this.authority.sessionPrincipal(user as User,"assistant");
       const result=await this.invoke(p,"lightmoni_tasks_plan",{...input,idempotency_key:randomUUID()},{signal,session_id:scope?.session_id});

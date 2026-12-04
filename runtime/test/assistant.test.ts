@@ -193,6 +193,48 @@ test("session review status follows native deployment and operation records", as
   assert.equal((await f.request(path)).data.status, "idle");
   assert.equal((await f.request("/sessions")).data.items[0].status, "idle");
 });
+
+test("session summaries keep only current status events and retain full conversation detail", async t => {
+  const f = await fixture(t);
+  const store = new Store(f.db, f.deps.now);
+  const first = (await f.request("/sessions", "POST", { title: "History", category: "Review" })).data;
+  const second = await session(f);
+  const history = "historical tool output\n".repeat(5000);
+  const event = (sequence: number, turn_id: string, type: string, data = {}) => ({
+    sequence, turn_id, type, data, session_id: first.id, timestamp: first.created_at,
+  });
+  const messages = [{ role: "assistant", content: history }];
+  const events = [
+    event(1, "earlier", "user.message"),
+    event(2, "earlier", "tool.result", { status: "success", value: { history } }),
+    event(3, "earlier", "turn.failed"),
+    event(4, "current", "user.message", { text: "review the draft" }),
+    event(5, "current", "tool.result", { status: "error", value: { history } }),
+    event(6, "current", "tool.result", { status: "success", tool: "draft_dashboard", value: { draft: {} } }),
+    event(7, "current", "turn.completed"),
+  ];
+  store.put(`session/alice/${first.id}`, { ...first, messages, events, updated_at: new Date(at.getTime() + 1000).toISOString() });
+
+  const [summary] = store.sessionSummaries("session/alice/", false, 0, 1);
+  assert.equal(summary.id, first.id);
+  assert.equal("messages" in summary, false);
+  assert.deepEqual(summary.events.map(({ turn_id, type }) => [turn_id, type]), [
+    ["current", "user.message"], ["current", "tool.result"], ["current", "turn.completed"],
+  ]);
+
+  const page = await f.request("/sessions");
+  assert.equal(page.status, 200);
+  assert.deepEqual(page.data.items.map(({ id, status }: any) => [id, status]), [[first.id, "needs_action"], [second, "idle"]]);
+  assert.equal(page.data.items[0].category, "Review");
+  assert.equal(page.data.items[0].messages, null);
+  assert.equal(page.data.items[0].events, null);
+  assert.deepEqual((await f.request("/sessions?offset=1")).data.items.map(({ id }: any) => id), [second]);
+  const detail = (await f.request(`/sessions/${first.id}`)).data;
+  assert.equal(detail.status, "needs_action");
+  assert.deepEqual(detail.messages, messages);
+  assert.deepEqual(detail.events, events);
+});
+
 async function session(f: any) {
   const result = await f.request("/sessions", "POST", { title: "fixture" });
   assert.equal(result.status, 201, result.raw);
@@ -1264,4 +1306,39 @@ test("assistant timing options are validated at registration", async (t) => {
   await assert.rejects(fixture(t, { heartbeatMs: 100 }), /heartbeat interval/);
   await assert.rejects(fixture(t, { maxTurnDuration: 500 }), /turn duration cap/);
   await assert.rejects(fixture(t, { turnTimeout: 0 }), /turn idle timeout/);
+});
+
+test("assistant exposes read-only host tools and refreshes the original maintenance record in session history", async t => {
+  let status = "awaiting_approval";
+  const lookups: string[][] = [];
+  const machines = {
+    diagnoseSSH: async (machineID: string, actorID: string) => {
+      assert.equal(machineID, "host");
+      assert.equal(actorID, "alice");
+      return { machine_id: machineID, transport: "ssh", observed_at: at.toISOString(), platform: "linux" };
+    },
+    assistantRuntimeMaintenance: (machineID: string, actorID: string, planID?: string) => {
+      lookups.push([machineID, actorID, planID ?? ""]);
+      return { requested_machine_id: machineID, maintenance: { machine_id: "original-host", id: "runtime-plan", status } };
+    },
+  } as AssistantOptions["machines"];
+  const runtime: Runtime = async (input, _signal, tool, emit) => {
+    const names = input.tools.map(definition => definition.name);
+    assert.ok(names.includes("diagnose_managed_machine_ssh"));
+    assert.ok(names.includes("get_agent_runtime_maintenance"));
+    assert.ok(!names.some(name => /(?:apply|cancel|reconcile).*runtime/.test(name)));
+    assert.equal((await tool!("diagnose_managed_machine_ssh", { machine_id: "host" })).transport, "ssh");
+    const value = await tool!("get_agent_runtime_maintenance", { machine_id: "host" });
+    await emit({ type: "event", name: "tool.result", data: { tool: "get_agent_runtime_maintenance", status: "success", value } });
+  };
+  const f = await fixture(t, { machines, runtime });
+  await configure(f);
+  const path = `/sessions/${await session(f)}`;
+  assert.match((await f.request(path + "/turns", "POST", { text: "inspect host" })).raw, /turn.completed/);
+  assert.equal((await f.request(path)).data.status, "needs_action");
+  assert.deepEqual(lookups.at(-1), ["original-host", "alice", "runtime-plan"]);
+  status = "unknown";
+  assert.equal((await f.request("/sessions")).data.items[0].status, "needs_action");
+  status = "cancelled";
+  assert.equal((await f.request(path)).data.status, "idle");
 });

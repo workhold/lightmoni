@@ -144,6 +144,14 @@ type TargetRepairRow = {
 };
 
 export interface ServiceDeploymentStore {
+  configuration: {
+    serviceInput(input: Record<string, any>): { name: string; description: string; repository_url: string };
+    targetInput(serviceID: string, input: Record<string, any>): { service: { id: string; name: string }; machine: { id: string; name: string; address: string; port: number; agent_id: string }; adapter: ServiceAdapter; config: ReturnType<typeof safeTargetConfig> };
+    releaseInput(serviceID: string, input: Record<string, any>): { service: { id: string; name: string }; version: string; source_type: string; source_ref: string };
+    createService(input: Record<string, any>, actor: string): ReturnType<typeof serviceView>;
+    createTarget(serviceID: string, input: Record<string, any>): ReturnType<typeof targetView>;
+    createRelease(serviceID: string, input: Record<string, any>, actor: string): ReturnType<typeof releaseView>;
+  };
   /** Sanitized service inventory for assistant reads. */
   assistantServices(): ReturnType<typeof serviceView>[];
   /** Sanitized deployment record for assistant reads. */
@@ -920,16 +928,22 @@ export function registerServiceDeployments(
     admin(deps, ctx);
     ctx.json(db.all<any>("SELECT * FROM services ORDER BY updated_at DESC,id").map(serviceView));
   }));
-  router.post("/api/v1/services", safe(deps, async (ctx) => {
-    admin(deps, ctx);
-    const input = await body(ctx);
+  const serviceInput: ServiceDeploymentStore["configuration"]["serviceInput"] = input => {
     const name = text(input.name, "name", 128);
     const description = text(input.description ?? "", "description", 4000, false);
     const repositoryURL = text(input.repository_url ?? "", "repository_url", 2048, false);
     if (/[\u0000-\u001f\u007f]/.test(name)) fail(400, "invalid name");
+    return { name, description, repository_url: repositoryURL };
+  };
+  const createService: ServiceDeploymentStore["configuration"]["createService"] = (input, actor) => {
+    const { name, description, repository_url } = serviceInput(input);
     const at = nowISO(deps), serviceID = id();
-    db.run("INSERT INTO services(id,name,description,repository_url,created_at,updated_at,created_by) VALUES(?,?,?,?,?,?,?)", serviceID, name, description, repositoryURL, at, at, ctx.user.id);
-    ctx.json(service(serviceID), 201);
+    db.run("INSERT INTO services(id,name,description,repository_url,created_at,updated_at,created_by) VALUES(?,?,?,?,?,?,?)", serviceID, name, description, repository_url, at, at, actor);
+    return service(serviceID);
+  };
+  router.post("/api/v1/services", safe(deps, async (ctx) => {
+    admin(deps, ctx);
+    ctx.json(createService(await body(ctx), ctx.user.id), 201);
   }));
   router.get("/api/v1/services/:id", safe(deps, (ctx) => {
     admin(deps, ctx);
@@ -938,17 +952,23 @@ export function registerServiceDeployments(
   }));
 
   router.get("/api/v1/services/:id/targets", safe(deps, (ctx) => { admin(deps, ctx); ctx.json(targets(ctx.params.id)); }));
-  router.post("/api/v1/services/:id/targets", safe(deps, async (ctx) => {
-    admin(deps, ctx);
-    const serviceID = ctx.params.id, input = await body(ctx);
-    ensureService(serviceID);
+  const targetInput: ServiceDeploymentStore["configuration"]["targetInput"] = (serviceID, input) => {
+    const parent = service(serviceID);
     const machine = ensureMachine(text(input.machine_id, "machine_id", 128));
     const adapter = text(input.adapter ?? "systemd", "adapter", 32) as ServiceAdapter;
     if (!ADAPTERS.has(adapter)) fail(400, "unsupported deployment adapter");
     const config = safeTargetConfig(adapter, jsonObject(input.config, "config"));
+    return { service: { id: parent.id, name: parent.name }, machine, adapter, config };
+  };
+  const createTarget: ServiceDeploymentStore["configuration"]["createTarget"] = (serviceID, input) => {
+    const { machine, adapter, config } = targetInput(serviceID, input);
     const at = nowISO(deps), targetID = id();
     db.run("INSERT INTO service_targets(id,service_id,machine_id,adapter,config_json,created_at,updated_at) VALUES(?,?,?,?,?,?,?)", targetID, serviceID, machine.id, adapter, JSON.stringify(config), at, at);
-    ctx.json({ ...targetView(db.get<any>("SELECT t.*,m.name AS machine_name FROM service_targets t JOIN managed_machines m ON m.id=t.machine_id WHERE t.id=?", targetID)!), preflight: null }, 201);
+    return targetView(db.get<any>("SELECT t.*,m.name AS machine_name FROM service_targets t JOIN managed_machines m ON m.id=t.machine_id WHERE t.id=?", targetID)!);
+  };
+  router.post("/api/v1/services/:id/targets", safe(deps, async (ctx) => {
+    admin(deps, ctx);
+    ctx.json({ ...createTarget(ctx.params.id, await body(ctx)), preflight: null }, 201);
   }));
   const saveTarget = (current: { id: string; service_id: string }, adapter: string, config: ReturnType<typeof safeTargetConfig>, status: string) => {
     db.run("UPDATE service_targets SET adapter=?,config_json=?,status=?,updated_at=? WHERE id=? AND service_id=?", adapter, JSON.stringify(config), status, nowISO(deps), current.id, current.service_id);
@@ -1084,18 +1104,24 @@ export function registerServiceDeployments(
   }));
 
   router.get("/api/v1/services/:id/releases", safe(deps, (ctx) => { admin(deps, ctx); ctx.json(releases(ctx.params.id)); }));
-  router.post("/api/v1/services/:id/releases", safe(deps, async (ctx) => {
-    admin(deps, ctx);
-    const serviceID = ctx.params.id, input = await body(ctx);
-    ensureService(serviceID);
+  const releaseInput: ServiceDeploymentStore["configuration"]["releaseInput"] = (serviceID, input) => {
+    const parent = service(serviceID);
     const version = text(input.version, "version", 128);
     if (!RELEASE_VERSION.test(version)) fail(400, "invalid version");
     const sourceType = text(input.source_type ?? "artifact", "source_type", 32);
     if (!["artifact", "git", "container"].includes(sourceType)) fail(400, "invalid source_type");
     const sourceRef = text(input.source_ref, "source_ref", 2048);
+    return { service: { id: parent.id, name: parent.name }, version, source_type: sourceType, source_ref: sourceRef };
+  };
+  const createRelease: ServiceDeploymentStore["configuration"]["createRelease"] = (serviceID, input, actor) => {
+    const { version, source_type, source_ref } = releaseInput(serviceID, input);
     const at = nowISO(deps), releaseID = id();
-    db.run("INSERT INTO releases(id,service_id,version,source_type,source_ref,artifact_digest,artifact_size,artifact_format,manifest_json,status,created_at,created_by) VALUES(?,?,?,?,?,'',0,'','{}','pending_artifact',?,?)", releaseID, serviceID, version, sourceType, sourceRef, at, ctx.user.id);
-    ctx.json(releaseView(db.get<any>("SELECT * FROM releases WHERE id=?", releaseID)!), 201);
+    db.run("INSERT INTO releases(id,service_id,version,source_type,source_ref,artifact_digest,artifact_size,artifact_format,manifest_json,status,created_at,created_by) VALUES(?,?,?,?,?,'',0,'','{}','pending_artifact',?,?)", releaseID, serviceID, version, source_type, source_ref, at, actor);
+    return releaseView(db.get<any>("SELECT * FROM releases WHERE id=?", releaseID)!);
+  };
+  router.post("/api/v1/services/:id/releases", safe(deps, async (ctx) => {
+    admin(deps, ctx);
+    ctx.json(createRelease(ctx.params.id, await body(ctx), ctx.user.id), 201);
   }));
   router.put("/api/v1/services/:id/releases/:releaseId/artifact", safe(deps, async (ctx) => {
     admin(deps, ctx);
@@ -1446,5 +1472,6 @@ export function registerServiceDeployments(
     }
     return { service_id, target_id, review_url: `/services?service=${encodeURIComponent(service_id)}`, preflight };
   };
-  return { assistantServices, assistantDeployment, assistantDeploymentEvents, assistantServiceDetails, assistantDeployments, assistantPlan, assistantPreflight, assistantProposeTargetRepair, assistantTargetRepair };
+  return { assistantServices, assistantDeployment, assistantDeploymentEvents, assistantServiceDetails, assistantDeployments, assistantPlan, assistantPreflight, assistantProposeTargetRepair, assistantTargetRepair,
+    configuration: { serviceInput, targetInput, releaseInput, createService, createTarget, createRelease } };
 }

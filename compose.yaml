@@ -1,6 +1,6 @@
 services:
   lightmoni:
-    image: docker.heyphp.com/lightmoni/lightmoni:v0.1.49-20261129-014428-amd64
+    image: docker.heyphp.com/lightmoni/lightmoni:v0.1.58-20261204-151221-amd64
     platform: linux/amd64
     pull_policy: missing
     ports:

@@ -54,4 +54,8 @@ export interface AlertChangeProposal {
   result?: unknown;
 }
 export interface ToolTrace { callId: string; name: string; input: unknown; result?: unknown; status: 'running' | 'success' | 'error' | 'cancelled'; startedAt?: string; endedAt?: string }
-export interface TurnView { id: string; text: string; attachments: Attachment[]; answer: string; tools: ToolTrace[]; timestamp: string; startedAt?: string; endedAt?: string; status: 'running' | 'completed' | 'failed' | 'cancelled'; error?: string; compacting?: boolean; compacted?: boolean; degraded?: boolean; usage?: {input_tokens?: number; output_tokens?: number; total_tokens?: number}; compactionUsage?: {input_tokens?: number; output_tokens?: number; total_tokens?: number} }
+export interface TurnView { id: string; text: string; attachments: Attachment[]; answer: string; tools: ToolTrace[]; timestamp: string; startedAt?: string; endedAt?: string; status: 'running' | 'completed' | 'failed' | 'cancelled'; error?: string; compacting?: boolean; compacted?: boolean; degraded?: boolean; usage?: {input_tokens?: number; output_tokens?: number; total_tokens?: number}; compactionUsage?: {input_tokens?: number; output_tokens?: number; total_tokens?: number};
+  sshBatch?: {id: string; session_id: string; command_ids: string[]};
+  agentRollout?: {id: string; update_ids: string[]};
+  batchError?: boolean;
+}

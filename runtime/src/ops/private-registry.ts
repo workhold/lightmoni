@@ -1,5 +1,5 @@
 import {activeRegistryCleanup} from './registry-usage.js';
-import {queueRegistryContent} from './registry-content.js';
+import {browseRegistryContent,indexRegistryBrowse,queueRegistryContent,registryCatalogSnapshot} from './registry-content.js';
 import { fail } from "../shared/http.js";
 import { HTTPError } from "../shared/http.js";
 import type { Handler } from "../shared/types.js";
@@ -27,6 +27,7 @@ export function createPrivateRegistryController(
   workloads: DomainController,
 ) {
   const db = store.deps.db;
+  indexRegistryBrowse(store);
   const settings = () =>
     db.get<Row>("SELECT * FROM ops_private_registry_settings WHERE id=1")!;
   const revision = (supplied: any, actual: number) => {
@@ -34,14 +35,17 @@ export function createPrivateRegistryController(
       fail(400, "platform_revision_required");
     if (supplied !== actual) fail(409, "platform_revision_conflict");
   };
-  const overview = () => {
+  const overview = (includeCatalog=false) => {
     const key = systemApplicationID(store, "registry"),
       app = key ? store.get(key, "application") : undefined,
-      cfg = settings();
+      cfg = settings(),
+      cleanup = activeRegistryCleanup(db),
+      deployments = app?.spec.deployments ?? [];
     return {
-      cleanup_run: activeRegistryCleanup(db) ? store.action(activeRegistryCleanup(db)!) : null,
+      cleanup_run: cleanup ? store.action(cleanup) : null,
       revision: app?.revision ?? 0,
       application: app ? store.public(app) : null,
+      ...(includeCatalog?{catalog_snapshot:!cleanup&&deployments.length?registryCatalogSnapshot(store,deployments[0].cluster_id):null}:{}),
       external: {
         revision: cfg.revision,
         carrier_cluster_id: cfg.carrier_cluster_id,
@@ -49,25 +53,24 @@ export function createPrivateRegistryController(
           ? store.public(store.get(cfg.website_id, "website"))
           : null,
       },
-      deployments: (app?.spec.deployments ?? []).map((d: Row) => ({
-        cluster_id: d.cluster_id,
-        machine_id: d.machine_ids[0],
-        address: d.registry_address,
-        cache_scope: registryCacheScope(d.registry_address),
-        host_ports: Object.fromEntries((app?.spec.ports??[]).map((p:Row)=>[p.name,d.host_ports?.[p.name]??p.host_port])),
-        cache_enabled:
-          store.get(d.cluster_id, "cluster").spec.image_cache?.enabled === true,
-        endpoint: registeredRegistryEndpoint(store, d.cluster_id) ?? "",
-        status: {
-          ...app?.status.deployments?.[d.cluster_id],
-          cache_pending:
-            d.registry_cache_enabled !==
-              (store.get(d.cluster_id, "cluster").spec.image_cache?.enabled ===
-                true) ||
-            store.get(d.cluster_id, "cluster").status.image_cache?.state ===
-              "pending",
-        },
-      })),
+      deployments: deployments.map((d: Row) => {
+        const cluster=store.get(d.cluster_id,"cluster"),machineID=d.machine_ids[0];
+        const cacheEnabled=cluster.spec.image_cache?.enabled===true;
+        return {
+          cluster_id:d.cluster_id,
+          cluster_name:cluster.name,
+          cluster_revision:cluster.revision,
+          machine_id:machineID,
+          machine_name:db.get<{name:string}>("SELECT name FROM managed_machines WHERE id=?",machineID)?.name,
+          address:d.registry_address,
+          cache_scope:registryCacheScope(d.registry_address),
+          host_ports:Object.fromEntries((app?.spec.ports??[]).map((p:Row)=>[p.name,d.host_ports?.[p.name]??p.host_port])),
+          cache_enabled:cacheEnabled,
+          endpoint:registeredRegistryEndpoint(store,d.cluster_id)??"",
+          status:{...app?.status.deployments?.[d.cluster_id],
+            cache_pending:d.registry_cache_enabled!==cacheEnabled||cluster.status.image_cache?.state==="pending"},
+        };
+      }),
     };
   };
   const publish = async (app: PlatformResource, cid: string, actor: string) =>
@@ -318,9 +321,12 @@ export function createPrivateRegistryController(
         ctx.res.setHeader("Cache-Control", "no-store");
         ctx.json(queueRegistryContent(store, safeObject(await ctx.body()), ctx.user.id, cleanup), 202);
       }));
+    r.post(base + "/images/browse", safe(async ctx => {
+      ctx.json(browseRegistryContent(store, safeObject(await ctx.body()), ctx.user.id));
+    }));
     r.get(
       base,
-      safe((ctx) => ctx.json(overview())),
+      safe((ctx) => ctx.json(overview(ctx.url.searchParams.get("view")==="images"))),
     );
     r.post(
       base + "/deployments",
@@ -350,13 +356,24 @@ export function createPrivateRegistryController(
   const tick = async () => {
     const key = systemApplicationID(store, "registry");
     if (!key) return;
-    for (const d of store.get(key, "application").spec.deployments) {
+    const app=store.get(key, "application");
+    store.reconcileRegistryReads(app.id);
+    for (const d of app.spec.deployments) {
       const c = store.get(d.cluster_id, "cluster");
       if (
         d.registry_cache_enabled !== (c.spec.image_cache?.enabled === true) ||
         c.status.image_cache?.state === "pending"
       )
         await syncClusterCache(c, c.authorized_by);
+    }
+    if(activeRegistryCleanup(db)||!store.authorized(app.authorized_by))return;
+    for(const d of app.spec.deployments) {
+      if(!app.status.deployments?.[d.cluster_id]?.applied_revision)continue;
+      try{
+        browseRegistryContent(store,{cluster_id:d.cluster_id},app.authorized_by);
+      }catch(e){
+        if(!(e instanceof HTTPError))throw e;
+      }
     }
   };
   return {

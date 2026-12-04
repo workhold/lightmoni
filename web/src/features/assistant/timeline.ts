@@ -5,6 +5,15 @@ import type { TimeRange } from '../../shared/types';
 import type {Language} from '../../shared/i18n';
 import {translator} from '../alerts/translation.ts';
 
+const referenceID = (value: unknown): value is string => typeof value === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(value);
+const referenceIDs = (value: unknown): value is string[] => Array.isArray(value) && value.length >= 2 && value.every(referenceID);
+function batchReference(value: unknown, field: 'command_ids' | 'update_ids') {
+  if (!value || typeof value !== 'object') return;
+  const record = value as Record<string, unknown>;
+  const members = record[field];
+  if (referenceID(record.id) && referenceIDs(members)) return {id:record.id, members};
+}
+
 /** Reproduce the successful analysis scope when previewing a stored draft. */
 export function queryRangeFromTurn(turn: TurnView, draftCallId?: string): TimeRange | undefined {
   const draftIndex = draftCallId ? turn.tools.findIndex(tool => tool.callId === draftCallId) : -1;
@@ -57,7 +66,15 @@ export function assistantTimeline(events: AssistantEvent[],language:Language='zh
       }
       turn[key] = usage;
     }
-    if (event.type === 'turn.completed') { turn.status = 'completed'; turn.endedAt = event.timestamp; }
+    if (event.type === 'turn.completed') {
+      turn.status = 'completed';
+      turn.endedAt = event.timestamp;
+      const ssh = batchReference(data.ssh_batch, 'command_ids');
+      const agent = batchReference(data.agent_rollout, 'update_ids');
+      if (ssh && referenceID(event.session_id)) turn.sshBatch = {id:ssh.id, session_id:event.session_id, command_ids:ssh.members};
+      if (agent) turn.agentRollout = {id:agent.id, update_ids:agent.members};
+      turn.batchError = data.ssh_batch_error === true || data.agent_rollout_error === true;
+    }
     if (event.type === 'turn.cancelled' || event.type === 'turn.failed') {
       turn.status = event.type === 'turn.cancelled' ? 'cancelled' : 'failed';
       turn.compacting = false;
