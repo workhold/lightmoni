@@ -114,6 +114,25 @@ test('Docker log recovery skips events before the queue retention window without
  assert.deepEqual(rows.map(row=>row.body.stringValue),['current']);
  assert.equal(rows[0].attributes.find((value:any)=>value.key==='lightmoni.source_seq').value.intValue,'6');
 });
+test('a Docker stream failure keeps its checkpoint while the other stream collects and the next cycle recovers',async t=>{
+ const agent=agentFixture(t),time=formatNanoTime(nowNano()-1000000000n);
+ let stdoutAvailable=false;
+ const observer=new ApplicationObserver(agent,async()=>({stdout:'',stderr:''}),async(_args,_signal,stream)=>{
+  if(stream==='stdout'&&!stdoutAvailable)throw Error('docker_logs_unavailable');
+  return {stdout:`${time} stdout line\n`,stderr:`${time} stderr line\n`,complete:true};
+ });
+ await assert.rejects(observer.collectLogs(container,target),/docker_logs_unavailable/);
+ assert.deepEqual(agent.queue.db.all<any>('SELECT path FROM log_cursors').map(row=>row.path),['docker:'+container.id+':stderr']);
+ const first=agent.queue.next()!;
+ assert.equal(decodeOTLP('logs',first.payload,first.content_type).resourceLogs[0].scopeLogs[0].logRecords[0].body.stringValue,'stderr line');
+ agent.queue.complete(first.id);
+ stdoutAvailable=true;
+ await observer.collectLogs(container,target);
+ const second=agent.queue.next()!;
+ assert.equal(decodeOTLP('logs',second.payload,second.content_type).resourceLogs[0].scopeLogs[0].logRecords[0].body.stringValue,'stdout line');
+ agent.queue.complete(second.id);
+ assert.equal(agent.queue.next(),undefined);
+});
 test('automatic Docker discovery records app gauges and does not adopt external containers',async t=>{
  const agent=agentFixture(t);let stats=false;const observer=new ApplicationObserver(agent,async(_file,args)=>{if(args.includes('stats')){stats=true;return {stdout:JSON.stringify({ID:container.id,CPUPerc:'2.4%',MemUsage:'32MiB / 1GiB',MemPerc:'3.12%',NetIO:'1MB / 2MB',BlockIO:'3MB / 4MB',PIDs:'5'})+'\n',stderr:''};}return {stdout:[{ID:container.id,Names:container.name,Image:container.image,State:'running',Ports:'',Labels:'io.lightmoni.platform.instance=instance-a'},{ID:'b'.repeat(64),Names:'external',Image:'busybox',State:'exited',Ports:'',Labels:''}].map(x=>JSON.stringify(x)).join('\n'),stderr:''};},async()=>({stdout:'',stderr:''}));observer.targets=[target];await observer.collect();assert(stats);assert.equal(observer.inventory?.containers.length,2);assert.equal(observer.inventory?.containers[1].deployment_id,'');await agent.sdk.flush({timeoutMs:1000});const batch=agent.queue.next()!;const msg:any=decodeOTLP('metrics',batch.payload,batch.content_type);assert.equal(batch.table,'lightmoni_application');assert(msg.resourceMetrics[0].scopeMetrics[0].metrics.some((m:any)=>m.name==='container.memory.used'));
 });

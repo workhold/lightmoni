@@ -51,22 +51,22 @@ export default function PrivateRegistryPage({view='all'}:{view?:'all'|'images'|'
   const clusterID = Form.useWatch("cluster_id", form);
   const clusters = (overview.resources ?? []).filter((r) => r.kind === "cluster"),
     site = data?.external?.website;
+  const includeCatalog=view!=="registry";
+  const needsOverview=view!=="images"||!!dialog||!!installID;
   const load = useCallback(async (quiet = false) => {
     if (!quiet) setLoading(true);
     try {
-      const [registry, all] = await Promise.all([
-        api<Spec>("/ops/private-registry"),
-        api<Overview>("/ops/overview"),
+      await Promise.all([
+        api<Spec>("/ops/private-registry"+(includeCatalog?"?view=images":"")).then(setData).finally(()=>setLoading(false)),
+        ...(needsOverview?[api<Overview>("/ops/overview").then(setOverview)]:[]),
       ]);
-      setData(registry);
-      setOverview(all);
       if (!quiet) setError("");
     } catch (e) {
       setError(errorText(e));
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [includeCatalog,needsOverview]);
   useEffect(() => {
     void load();
     const timer = setInterval(() => void load(true), 10000);
@@ -191,15 +191,15 @@ export default function PrivateRegistryPage({view='all'}:{view?:'all'|'images'|'
     }
   };
   const toggle = async (row: Spec, enabled: boolean) => {
-    const c = clusters.find((c) => c.id === row.cluster_id);
-    if (!c) return;
-    setSwitching(c.id);
+    const revision=row.cluster_revision??clusters.find(c=>c.id===row.cluster_id)?.revision;
+    if(!Number.isSafeInteger(revision))return;
+    setSwitching(row.cluster_id);
     try {
       await api(
-        "/ops/private-registry/clusters/" + encodeURIComponent(c.id) + "/cache",
+        "/ops/private-registry/clusters/" + encodeURIComponent(row.cluster_id) + "/cache",
         {
           method: "PUT",
-          body: JSON.stringify({ revision: c.revision, enabled }),
+          body: JSON.stringify({ revision, enabled }),
         },
       );
       void message.success(
@@ -216,7 +216,9 @@ export default function PrivateRegistryPage({view='all'}:{view?:'all'|'images'|'
     }
   };
   const clusterName = (id: string) =>
-    clusters.find((c) => c.id === id)?.name ?? id;
+    data?.deployments?.find((d:Spec)=>d.cluster_id===id)?.cluster_name??clusters.find(c=>c.id===id)?.name??id;
+  const machineName=(id:string)=>
+    data?.deployments?.find((d:Spec)=>d.machine_id===id)?.machine_name??overview.machines?.find(m=>m.id===id)?.name??id;
   const deployment = data?.deployments?.find(
       (d: Spec) => d.cluster_id === clusterID,
     ),
@@ -298,8 +300,7 @@ export default function PrivateRegistryPage({view='all'}:{view?:'all'|'images'|'
                         {clusterName(r.cluster_id)}
                       </Link>
                       <div className="lm-ops-note">
-                        {overview.machines?.find((m) => m.id === r.machine_id)
-                          ?.name ?? r.machine_id}
+                        {machineName(r.machine_id)}
                       </div>
                     </>
                   ),
@@ -371,7 +372,7 @@ export default function PrivateRegistryPage({view='all'}:{view?:'all'|'images'|'
               )}
             </p>
           </div>
-          {view!=='registry'&&<RegistryImagesPanel registry={data} machineName={id=>overview.machines?.find(m=>m.id===id)?.name??id} clusterName={clusterName} onChange={()=>void load(true)}/>}
+          {view!=='registry'&&<RegistryImagesPanel registry={data} machineName={machineName} clusterName={clusterName} onChange={()=>void load(true)}/>}
           {view!=='images'&&
           <div className="lm-ops-panel">
             <div className="lm-ops-subheading">

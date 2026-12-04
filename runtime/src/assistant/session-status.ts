@@ -1,6 +1,7 @@
-import type { Event, Session } from "./types.js";
+import type { Event } from "./types.js";
 
 export type SessionStatus = "running" | "needs_action" | "failed" | "idle";
+export type SessionStatusEvent = Pick<Event, "type" | "turn_id" | "data">;
 
 function needsReview(value: unknown, depth = 0): boolean {
   if (!value || typeof value !== "object" || depth > 3) return false;
@@ -10,10 +11,10 @@ function needsReview(value: unknown, depth = 0): boolean {
   return ["proposal", "plan", "result"].some(key => needsReview(item[key], depth + 1));
 }
 
-export function sessionStatus(session: Session, active: boolean, currentReview?: (event: Event) => boolean | undefined): SessionStatus {
+export function sessionStatus(session: { events: readonly SessionStatusEvent[] }, active: boolean, currentReview?: (event: SessionStatusEvent) => boolean | undefined): SessionStatus {
   if (active) return "running";
   const events = session.events ?? [];
-  const latest = [...events].reverse().find(event => event.type === "user.message") as Event | undefined;
+  const latest = [...events].reverse().find(event => event.type === "user.message");
   if (!latest) return "idle";
   const turn = events.filter(event => event.turn_id === latest.turn_id);
   if (turn.some(event => event.type === "turn.failed")) return "failed";

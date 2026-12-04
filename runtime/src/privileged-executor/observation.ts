@@ -3,6 +3,7 @@ import {existsSync,realpathSync} from 'node:fs';
 import {randomUUID} from 'node:crypto';
 import {DB} from '../shared/sqlite.js';
 import {ApplicationObserver,readDockerLogs} from '../agent/application-observer.js';
+import {defaultConfig} from '../agent/config.js';
 import {saveLogCursor,type Batch,type LogCursor} from '../agent/queue.js';
 import {encodeOTLP,nowNano} from '../shared/otlp.js';
 import type {ApplicationObservation} from '../shared/application-observation.js';
@@ -22,7 +23,10 @@ export class ExecutorApplicationObserver {
   const accept=(b:Batch,_owned:boolean,cursor?:LogCursor)=>this.db.transaction(()=>{saveObservationBatch(this.db,b.id,b.signal,b.payload);if(cursor)saveLogCursor(this.db,cursor);});
   const sdk={withTable:()=>({gauge:(name:string,{unit}:{unit:string})=>({record:(value:number,attributes:Record<string,string>)=>this.metrics.push({name,unit,gauge:{dataPoints:[{asDouble:value,timeUnixNano:nowNano().toString(),attributes:Object.entries(attributes).map(([key,value])=>({key,value:{stringValue:value}}))}]}})})})};
   const command:typeof operationCommand=async(_file,args,options)=>{if((await inspectManagedDockerDaemon()).daemon_id!==config.daemon_id)refuse('docker_daemon_changed');return operationCommand(this.binary(),['--host=unix:///var/run/docker.sock',...(args[0]==='--context'?args.slice(2):args)],options);};
-  this.observer=new ApplicationObserver({queue:{db:this.db},identity:{agent_id:config.agent_id,host_id:config.machine_id},config:{max_batch_bytes:256<<10},accept,sdk} as any,command,(args,signal,stream,checkpoint)=>readDockerLogs(args,signal,stream,checkpoint,{executable:this.binary(),prefix:['--host=unix:///var/run/docker.sock']}));
+  const {max_age_seconds,max_retention_seconds}=defaultConfig();
+  this.observer=new ApplicationObserver({queue:{db:this.db},identity:{agent_id:config.agent_id,host_id:config.machine_id},
+    config:{max_batch_bytes:256<<10,max_age_seconds,max_retention_seconds},accept,sdk},command,
+    (args,signal,stream,checkpoint)=>readDockerLogs(args,signal,stream,checkpoint,{executable:this.binary(),prefix:['--host=unix:///var/run/docker.sock']}));
  }
  private binary(){const path=['/usr/local/bin/docker','/usr/bin/docker'].find(p=>existsSync(p));if(!path)return refuse('docker_cli_missing');return rootPath(realpathSync(path));}
  status():ApplicationObservation {
