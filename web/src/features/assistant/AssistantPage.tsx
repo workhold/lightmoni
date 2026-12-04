@@ -3,15 +3,15 @@ import {useI18n} from '../../shared/i18n';
 import type {Translator} from '../../shared/i18n';
 import {chinese} from '../alerts/translation';
 import {isDashboardGrid} from '../dashboards/layout';
-import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import {useNavigate, useSearchParams} from 'react-router-dom';
 import {MessageScroller} from '@shadcn/react/message-scroller';
-import { ArrowDownOutlined, ArrowRightOutlined, BarChartOutlined, BellOutlined, CheckOutlined, CloseOutlined, CodeOutlined, CopyOutlined, DeleteOutlined, EditOutlined, FolderOutlined, FilePdfOutlined, HistoryOutlined, LoadingOutlined, MessageOutlined, PictureOutlined, PlusOutlined, PicRightOutlined, ReloadOutlined, SearchOutlined, SettingOutlined, SlidersOutlined, ThunderboltOutlined } from '@ant-design/icons';
+import { ArrowDownOutlined, ArrowRightOutlined, BarChartOutlined, BellOutlined, CheckOutlined, CloseOutlined, CodeOutlined, CopyOutlined, DeleteOutlined, EditOutlined, FilePdfOutlined, HistoryOutlined, LoadingOutlined, MessageOutlined, PictureOutlined, PlusOutlined, PicRightOutlined, ReloadOutlined, SearchOutlined, SettingOutlined, ThunderboltOutlined } from '@ant-design/icons';
 import XMarkdown, { type ComponentProps } from '@ant-design/x-markdown';
 import '@ant-design/x-markdown/themes/light.css';
 import '@ant-design/x-markdown/themes/dark.css';
 import {useAppearance} from '../../shared/appearance';
-import { App, Alert, AutoComplete, Button, Checkbox, Collapse, Drawer, Input, Modal, Popconfirm, Popover, Select, Space, Spin, Table, Tag, Tooltip } from '../../shared/ui';
+import { App, Alert, Button, Checkbox, Collapse, Drawer, Input, Modal, Popconfirm, Popover, Select, Space, Spin, Table, Tag, Tooltip } from '../../shared/ui';
 import { api, post } from '../../shared/api';
 import {boundedMonitoringContext} from '../../shared/assistant-context';
 import type { CatalogTable, QueryResponse, TimeRange, User } from '../../shared/types';
@@ -317,53 +317,7 @@ function RunStatus({ turn, recovering, stopping, onStop }: { turn?: TurnView; re
   </div>;
 }
 
-type CategoryOption={value:string;label:ReactNode;create?:boolean};
-
-function CategoryField({value,options,className,onCommit,ariaLabel,placeholder,disabled}:{value:string;options:{value:string;label:ReactNode}[];className?:string;onCommit:(value:string)=>void;ariaLabel:string;placeholder:string;disabled?:boolean}) {
-  const {t}=useI18n(),[draft,setDraft]=useState(value.trim()),committed=useRef(value.trim());
-  useEffect(()=>{committed.current=value.trim();setDraft(value.trim())},[value]);
-  const commit=(next:string)=>{const normalized=next.trim();if(normalized===committed.current)return;committed.current=normalized;onCommit(normalized);};
-  const text=draft.trim();
-  const categoryOptions:CategoryOption[]=(():CategoryOption[]=>{
-    if(!text||options.some(option=>option.value===text))return options;
-    return [{value:text,label:<span className="lm-assistant-category-create"><PlusOutlined aria-hidden="true"/>{t(`创建新分类：${text}`,`Create new category: ${text}`)}</span>,create:true},...options];
-  })();
-  return <AutoComplete
-    className={className}
-    value={draft}
-    options={categoryOptions}
-    disabled={disabled}
-    onChange={next=>setDraft(String(next))}
-    onSelect={next=>{const nextText=String(next).trim();setDraft(nextText);commit(nextText)}}
-    onBlur={()=>commit(draft)}
-    onKeyDown={event=>{if(event.key==='Enter'){event.preventDefault();commit(text)}}}
-    filterOption={(input,option)=>Boolean((option as CategoryOption).create)||String(option?.value||'').toLowerCase().includes(input.toLowerCase())}
-    defaultActiveFirstOption={Boolean(text)&&!options.some(option=>option.value===text)}
-    placeholder={placeholder}
-    aria-label={ariaLabel}
-  />;
-}
-
-function CategoryManager({categories,onRequestDelete,onRequestRename}:{categories:{value:string;count:number;baseKey?:string}[];onRequestDelete:(value:string)=>void;onRequestRename:(value:string)=>void}) {
-  const {t}=useI18n(),[open,setOpen]=useState(false);
-  return <>
-    <button type="button" className="lm-assistant-category-manage" onClick={()=>setOpen(true)}><SlidersOutlined aria-hidden="true"/><span>{t("管理分类","Manage categories")}</span></button>
-    <Modal open={open} title={t("管理分类","Manage categories")} footer={null} onCancel={()=>setOpen(false)} destroyOnHidden>
-      <div className="lm-assistant-category-manager">
-        {categories.map(item=>(
-          <div className="lm-assistant-category-manager-row" key={item.value}>
-            <span className="lm-assistant-category-manager-name">{item.value}</span>
-            <small>{t(`${item.count} 个对话`,`${item.count} conversations`)}</small>
-            <Button type="text" size="small" icon={<EditOutlined/>} aria-label={t(`重命名分类 ${item.value}`,`Rename category ${item.value}`)} onClick={()=>onRequestRename(item.value)}/>
-            <Button type="text" size="small" danger icon={<DeleteOutlined/>} aria-label={t(`删除分类 ${item.value}`,`Delete category ${item.value}`)} onClick={()=>onRequestDelete(item.value)}/>
-          </div>
-        ))}
-      </div>
-    </Modal>
-  </>;
-}
-
-function SessionHeaderEditor({title,category,options,disabled,onTitleCommit,onCategoryCommit}:{title:string;category:string;options:{value:string;label:ReactNode}[];disabled:boolean;onTitleCommit:(title:string)=>void;onCategoryCommit:(category:string)=>void}) {
+function SessionHeaderEditor({title,disabled,onTitleCommit}:{title:string;disabled:boolean;onTitleCommit:(title:string)=>void}) {
   const {t}=useI18n(),[draft,setDraft]=useState(title),committed=useRef(title);
   useEffect(()=>{committed.current=title;setDraft(title)},[title]);
   const commit=()=>{const next=draft.trim();if(!next||next===committed.current)return;committed.current=next;onTitleCommit(next);};
@@ -380,18 +334,11 @@ function SessionHeaderEditor({title,category,options,disabled,onTitleCommit,onCa
       maxLength={240}
       size="small"
     />
-    <CategoryField
-      className="lm-session-category-input"
-      value={category}
-      options={options}
-      disabled={disabled}
-      onCommit={onCategoryCommit}
-      ariaLabel={t('对话分类','Conversation category')}
-      placeholder={t('未分类','Uncategorized')}
-    />
   </div>;
 }
 
+type HistoryPage = { items: AssistantSession[]; next_offset: number | null };
+const HISTORY_PAGE_SIZE = 200;
 const HISTORY_DRAWER_MEDIA = '(max-width: 920px)';
 const INSPECTOR_DRAWER_MEDIA = '(max-width: 1260px)';
 
@@ -422,19 +369,17 @@ export function AssistantPanel({ compact = false, initialContext, initialPrompt,
   const [tables, setTables] = useState<CatalogTable[]>([]);
   const [catalogUnavailable, setCatalogUnavailable] = useState(false);
   const [catalogRefresh, setCatalogRefresh] = useState(0);
-  const [sessions, setSessions] = useState<AssistantSession[]>([]);
+  const [historyPage, setHistoryPage] = useState<HistoryPage>();
   const [archivedView, setArchivedView] = useState(false);
-  const [archives, setArchives] = useState<AssistantSession[]>([]);
-  const [archiveOffset, setArchiveOffset] = useState(0);
-  const [nextArchiveOffset, setNextArchiveOffset] = useState<number | null>(null);
-  const [archiveRefresh, setArchiveRefresh] = useState(0);
-  const [archiveLoading, setArchiveLoading] = useState(false);
-  const [archiveError, setArchiveError] = useState('');
+  const [historyOffset, setHistoryOffset] = useState(0);
+  const [historyRefresh, setHistoryRefresh] = useState(0);
+  const [historyLoading, setHistoryLoading] = useState(true);
+  const [historyError, setHistoryError] = useState('');
   const [selectingHistory, setSelectingHistory] = useState(false);
   const [checkedSessions, setCheckedSessions] = useState<string[]>([]);
   const [archiving, setArchiving] = useState(false);
   const archiveWork = useRef(false);
-  const archiveRevision = useRef(0);
+  const historyRevision = useRef(0);
   const [openedSession, setOpenedSession] = useState<AssistantSession>();
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [events, setEvents] = useState<AssistantEvent[]>([]);
@@ -457,14 +402,7 @@ export function AssistantPanel({ compact = false, initialContext, initialPrompt,
   const [search, setSearch] = useState('');
   const [historyOpen, setHistoryOpen] = useState(false);
   const [historyCollapsed, setHistoryCollapsed] = useState(false);
-  const [newCategory, setNewCategory] = useState("");
   const [deletingIds, setDeletingIds] = useState<string[]>([]);
-  const [hiddenBaseCategories,setHiddenBaseCategories]=useState<string[]>([]);
-  const [customCategories,setCustomCategories]=useState<string[]>([]);
-  const [categoryDelete,setCategoryDelete]=useState<{value:string;count:number;baseKey?:string}>();
-  const [deletingCategory,setDeletingCategory]=useState(false);
-  const [categoryRename,setCategoryRename]=useState<{value:string;next:string;count:number;baseKey?:string}>();
-  const [renamingCategory,setRenamingCategory]=useState(false);
   const [inspectorTab,setInspectorTab]=useState<WorkbenchTab>('context');
   const [selectedArtifact,setSelectedArtifact]=useState<string>();
   const [inspectorOpen,setInspectorOpen]=useState(false);
@@ -493,37 +431,53 @@ export function AssistantPanel({ compact = false, initialContext, initialPrompt,
   const previewController = useRef<AbortController | null>(null);
   const turns = useMemo(() => assistantTimeline(events, language, sessionStatus === 'failed'), [events, language, sessionStatus]);
   const table = tables.find(item => item.name === context.table);
-  const sessionRunning = !!sessionId && (activeTurns.current.has(sessionId) || runningIds.includes(sessionId) || sessionStatus === 'running');
+  const listedSession = historyPage?.items.find(session => session.id === sessionId);
+  const sessionRunning = !!sessionId && (activeTurns.current.has(sessionId) || runningIds.includes(sessionId) || sessionStatus === 'running' || listedSession?.status === 'running');
   const busy = creating || sessionRunning;
   const isWelcome = !sessionId && !requestedSessionId && !creating && !openingSession && !sessionReadError;
   const queue = sessionId ? queuedTurns.current.get(sessionId) ?? [] : [];
   void queueVersion;
 
-  async function refreshSessions(signal?: AbortSignal) {
-    const revision = archiveRevision.current;
-    const data = await api<{ items: AssistantSession[] }>('/assistant/sessions', { signal });
-    if (signal?.aborted || revision !== archiveRevision.current) return;
-    setSessions(data.items);
-    setRunningIds(data.items.filter(item => item.status === 'running').map(item => item.id));
+  function refreshHistory() {
+    ++historyRevision.current;
+    setHistoryRefresh(value => value + 1);
   }
+
   useEffect(() => {
-    if (!archivedView) return;
     const controller = new AbortController();
-    const revision = archiveRevision.current;
-    setArchiveLoading(true);
-    setArchiveError('');
-    void api<{items: AssistantSession[]; next_offset: number | null}>(`/assistant/sessions?archived=1&offset=${archiveOffset}`, {signal: controller.signal})
-      .then(result => {
-        if (controller.signal.aborted || revision !== archiveRevision.current) return;
-        setArchives(result.items);
-        setNextArchiveOffset(result.next_offset);
-      }).catch(problem => {
-        if (!controller.signal.aborted) setArchiveError(errorText(problem,t));
-      }).finally(() => {
-        if (!controller.signal.aborted) setArchiveLoading(false);
-      });
-    return () => controller.abort();
-  }, [archivedView, archiveOffset, archiveRefresh, t]);
+    const { signal } = controller;
+    const revision = historyRevision.current;
+    const isCurrent = () => !signal.aborted && revision === historyRevision.current;
+    const query = new URLSearchParams();
+    if (archivedView) query.set('archived', '1');
+    if (historyOffset) query.set('offset', String(historyOffset));
+    const path = query.size ? `/assistant/sessions?${query}` : '/assistant/sessions';
+    let timer: number | undefined;
+
+    setHistoryLoading(true);
+    setHistoryError('');
+    async function readHistory(initial = false) {
+      try {
+        const page = await api<HistoryPage>(path, {signal: AbortSignal.any([signal, AbortSignal.timeout(10000)])});
+        if (!isCurrent()) return;
+        if (historyOffset && !page.items.length) {
+          showHistoryPage(archivedView);
+          return;
+        }
+        setHistoryPage(page);
+        setHistoryError('');
+      } catch (problem) {
+        if (initial && isCurrent()) setHistoryError(errorText(problem, t));
+      } finally {
+        if (isCurrent()) {
+          if (initial) setHistoryLoading(false);
+          if (!archivedView) timer = window.setTimeout(readHistory, 3000);
+        }
+      }
+    }
+    void readHistory(true);
+    return () => { controller.abort(); window.clearTimeout(timer); };
+  }, [archivedView, historyOffset, historyRefresh, t]);
   useEffect(() => {
     const controller = new AbortController();
     const { signal } = controller;
@@ -551,14 +505,7 @@ export function AssistantPanel({ compact = false, initialContext, initialPrompt,
     const controller = new AbortController();
     const { signal } = controller;
     void api<User>('/auth/me', { signal }).then(actor => { if (!signal.aborted) setUser(actor); }).catch(() => {});
-    let timer: number | undefined;
-    const poll = async (initial = false) => {
-      try { await refreshSessions(AbortSignal.any([signal, AbortSignal.timeout(10000)])); }
-      catch (problem) { if (initial && !signal.aborted) setError(errorText(problem,t)); }
-      finally { if (!signal.aborted) timer = window.setTimeout(poll, 3000); }
-    };
-    void poll(true);
-    return () => { controller.abort(); window.clearTimeout(timer); };
+    return () => controller.abort();
   }, []);
   useEffect(() => {
     const history = window.matchMedia(HISTORY_DRAWER_MEDIA);
@@ -633,7 +580,6 @@ export function AssistantPanel({ compact = false, initialContext, initialPrompt,
       selectedSession.current = id;
       setSessionId(id);
       applySessionSnapshot(session);
-      if (!session.archived_at) setSessions(previous => previous.some(item => item.id === id) ? previous : [{ ...session, events: null, messages: null }, ...previous]);
       setSelectedArtifact(undefined);
       if (changed) {
         const draft = drafts.current.get(id);
@@ -708,6 +654,7 @@ export function AssistantPanel({ compact = false, initialContext, initialPrompt,
       await streamTurn(id,item.text,item.context,event=>{
         turnID ??= event.turn_id;
         const merged=mergeEvents(eventCache.current.get(id)??[],[event]); eventCache.current.set(id,merged);
+        if (event.type === 'user.message') refreshHistory();
         if (selectedSession.current === id) { setSessionStatus('running'); setEvents(merged); }
       },abort.signal,language,item.attachments,item.id);
       settled = true;
@@ -724,6 +671,7 @@ export function AssistantPanel({ compact = false, initialContext, initialPrompt,
       }
     } finally {
       try { applySessionSnapshot(await fetchSession(id, AbortSignal.timeout(10000))); } catch { /* Keep received progress. */ }
+      refreshHistory();
       const next=settled?takeNext(id):undefined;
       activeTurns.current.delete(id);
       if(next)void runTurn(id,next);
@@ -746,6 +694,7 @@ export function AssistantPanel({ compact = false, initialContext, initialPrompt,
         applySessionSnapshot(session);
         if (session.status && session.status !== 'running') {
           setRunningIds(previous => previous.filter(value => value !== id));
+          refreshHistory();
           const next = takeNext(id);
           if (next) void runTurn(id, next);
           return;
@@ -766,13 +715,14 @@ export function AssistantPanel({ compact = false, initialContext, initialPrompt,
     const item:QueuedTurn={id:createUUID(),text:prompt,attachments:[...attachments],context:frozenContext};
     let id=sessionId;
     if(!id){
+      showHistoryPage(false);
       creatingRef.current=true;
       const version=++selectionVersion.current;
       setCreating(true);
       try {
-        const session=await api<AssistantSession>('/assistant/sessions',{method:'POST',body:JSON.stringify({title:item.text.slice(0,60),category:newCategory})});
+        const session=await api<AssistantSession>('/assistant/sessions',{method:'POST',body:JSON.stringify({title:item.text.slice(0,60)})});
         id=session.id;
-        setSessions(previous=>[session,...previous.filter(item=>item.id!==session.id)]);
+        refreshHistory();
         if (version !== selectionVersion.current) {
           void runTurn(id, item);
           return;
@@ -824,7 +774,7 @@ export function AssistantPanel({ compact = false, initialContext, initialPrompt,
 
   function openSettings() { navigate('/admin?tab=models'); }
 
-  const selectedSessionData=sessions.find(session=>session.id===sessionId) ?? archives.find(session=>session.id===sessionId) ?? (openedSession?.id===sessionId ? openedSession : undefined);
+  const selectedSessionData=listedSession ?? (openedSession?.id===sessionId ? openedSession : undefined);
   const recoveringNow=!!sessionId&&recoveringIds.includes(sessionId);
   const runningTurn=sessionRunning?turns.filter(turn=>turn.status==='running').at(-1):undefined;
   function openDraft(value: DashboardDraft, analysisRange?: TimeRange) {
@@ -897,133 +847,46 @@ export function AssistantPanel({ compact = false, initialContext, initialPrompt,
       case 'stop': void cancel(); break;
     }
   }
-  const categoryLabel=(value?:string)=>value?.trim()?value.trim():t("未分类","Uncategorized");
-  const baseCategories=useMemo(()=>[
-    {key:'monitoring',value:t("监控","Monitoring")},
-    {key:'agents-hosts',value:t("Agent 与主机","Agents & hosts")},
-    {key:'operations',value:t("运维任务","Operations")},
-    {key:'research',value:t("研究","Research")},
-  ],[t]);
-  const hiddenCategoryStorageKey=user?`lightmoni.assistant.hiddenCategories.${user.id}`:'';
-  useEffect(()=>{if(!user)return;try{const hidden=localStorage.getItem(`lightmoni.assistant.hiddenCategories.${user.id}`);const custom=localStorage.getItem(`lightmoni.assistant.customCategories.${user.id}`);setHiddenBaseCategories(hidden?JSON.parse(hidden):[]);setCustomCategories(custom?JSON.parse(custom):[]);}catch{setHiddenBaseCategories([]);setCustomCategories([]);}},[user]);
-  const categoryOptions=useMemo(()=>{
-    const suggested=baseCategories.filter(item=>!hiddenBaseCategories.includes(item.key)).map(item=>item.value);
-    const used=sessions.map(session=>session.category?.trim()||"").filter(Boolean);
-    const values=[...new Set([t("未分类","Uncategorized"),...suggested,...customCategories,...used])];
-    return values.map(value=>({value:value===t("未分类","Uncategorized")?"":value,label:categoryLabel(value)}));
-  },[baseCategories,customCategories,hiddenBaseCategories,sessions,t]);
-  const categoryOptionsFor=(value?:string)=>categoryOptions.some(option=>option.value===(value||""))?categoryOptions:[...categoryOptions,{value:value||"",label:categoryLabel(value)}];
-  const managedCategories=useMemo(()=>{
-    const values=[...new Set([
-      ...baseCategories.filter(item=>!hiddenBaseCategories.includes(item.key)).map(item=>item.value),
-      ...customCategories,
-      ...sessions.map(session=>session.category?.trim()||"").filter(Boolean),
-    ])];
-    return values.map(value=>({value,count:sessions.filter(session=>(session.category?.trim()||"")===value).length,baseKey:baseCategories.find(item=>item.value===value)?.key}));
-  },[baseCategories,customCategories,hiddenBaseCategories,sessions]);
-
-  function requestDeleteCategory(value:string){
-    const normalized=value.trim();
-    if(!normalized)return;
-    setCategoryDelete({value:normalized,count:sessions.filter(session=>(session.category?.trim()||"")===normalized).length,baseKey:baseCategories.find(item=>item.value===normalized)?.key});
-  }
-  async function deleteCategory(){
-    const target=categoryDelete;
-    if(!target)return;
-    setDeletingCategory(true);
-    try {
-      const result=await api<{updated_count:number;skipped_count:number;skipped_session_ids:string[]}>(`/assistant/categories/${encodeURIComponent(target.value)}`,{method:'DELETE'});
-      setSessions(previous=>previous.map(session=>(session.category?.trim()||"")===target.value&&!result.skipped_session_ids.includes(session.id)?{...session,category:""}:session));
-      if(target.baseKey){
-        setHiddenBaseCategories(previous=>{
-          const next=[...new Set([...previous,target.baseKey!])];
-          try{localStorage.setItem(`lightmoni.assistant.hiddenCategories.${user?.id}`,JSON.stringify(next));}catch{}
-          return next;
-        });
-      }
-      setCategoryDelete(undefined);
-      if(result.skipped_count)void message.warning(t(`分类已部分删除；${result.skipped_count} 个正在响应的对话保持原分类`, `Category partially deleted; ${result.skipped_count} responding conversations kept their category`));
-      else void message.success(t('分类已删除','Category deleted'));
-    }
-    catch(problem){setError(errorText(problem,t));void message.error(errorText(problem,t));}
-    finally{setDeletingCategory(false);}
-  }
-  function updateCustomCategories(update:(values:string[])=>string[]){
-    setCustomCategories(previous=>{
-      const next=update(previous);
-      try{localStorage.setItem(`lightmoni.assistant.customCategories.${user?.id}`,JSON.stringify(next));}catch{}
-      return next;
-    });
-  }
-  function requestRenameCategory(value:string){
-    const normalized=value.trim();
-    if(!normalized)return;
-    setCategoryRename({value:normalized,next:normalized,count:sessions.filter(session=>(session.category?.trim()||"")===normalized).length,baseKey:baseCategories.find(item=>item.value===normalized)?.key});
-  }
-  async function renameCategory(){
-    const target=categoryRename;
-    if(!target)return;
-    const next=target.next.trim();
-    if(!next||next===target.value||new TextEncoder().encode(next).length>32)return;
-    setRenamingCategory(true);
-    try {
-      if(target.count>0){
-        const result=await api<{updated_count:number;skipped_count:number;skipped_session_ids:string[]}>(`/assistant/categories/${encodeURIComponent(target.value)}`,{method:'PATCH',body:JSON.stringify({category:next})});
-        setSessions(previous=>previous.map(session=>(session.category?.trim()||"")===target.value&&!result.skipped_session_ids.includes(session.id)?{...session,category:next}:session));
-        if(result.updated_count>0||result.skipped_count===0){
-          updateCustomCategories(previous=>[...new Set([...(target.baseKey&&result.skipped_count===0&&target.baseKey?[...previous]:previous.filter(value=>value!==target.value)),next])]);
-          if(target.baseKey&&result.skipped_count===0){
-            setHiddenBaseCategories(previous=>{
-              const nextHidden=[...new Set([...previous,target.baseKey!])];
-              try{localStorage.setItem(`lightmoni.assistant.hiddenCategories.${user?.id}`,JSON.stringify(nextHidden));}catch{}
-              return nextHidden;
-            });
-          }
-        }
-        setCategoryRename(undefined);
-        if(result.skipped_count)void message.warning(t(`分类已部分重命名；${result.skipped_count} 个正在响应的对话保持原分类`, `Category partially renamed; ${result.skipped_count} responding conversations kept their category`));
-        else void message.success(t('分类已重命名','Category renamed'));
-      } else {
-        if(target.baseKey){
-          setHiddenBaseCategories(previous=>{
-            const nextHidden=[...new Set([...previous,target.baseKey!])];
-            try{localStorage.setItem(`lightmoni.assistant.hiddenCategories.${user?.id}`,JSON.stringify(nextHidden));}catch{}
-            return nextHidden;
-          });
-        }
-        updateCustomCategories(previous=>[...new Set([...previous.filter(value=>value!==target.value),next])]);
-        setCategoryRename(undefined);
-        void message.success(t('分类建议已重命名','Category suggestion renamed'));
-      }
-    }
-    catch(problem){setError(errorText(problem,t));void message.error(errorText(problem,t));}
-    finally{setRenamingCategory(false);}
-  }
-  async function updateSessionCategory(id:string,category:string){
-    try { await api(`/assistant/sessions/${encodeURIComponent(id)}`,{method:"PATCH",body:JSON.stringify({category})}); updateHistoryMetadata(id,{category}); }
-    catch(problem){ setError(errorText(problem,t)); void message.error(errorText(problem,t)); }
-  }
   async function updateSessionTitle(id:string,title:string){
     const normalized=title.trim();
     if(!normalized)return;
-    try { await api(`/assistant/sessions/${encodeURIComponent(id)}`,{method:"PATCH",body:JSON.stringify({title:normalized})}); updateHistoryMetadata(id,{title:normalized}); }
+    try {
+      const updated = await api<AssistantSession>(`/assistant/sessions/${encodeURIComponent(id)}`, {method:'PATCH',body:JSON.stringify({title:normalized})});
+      const rename = (session: AssistantSession) => session.id === id ? {...session,title:updated.title} : session;
+      refreshHistory();
+      setHistoryPage(previous => previous && {...previous,items:previous.items.map(rename)});
+      setOpenedSession(previous => previous && rename(previous));
+    }
     catch(problem){ setError(errorText(problem,t)); void message.error(errorText(problem,t)); }
-  }
-  function updateHistoryMetadata(id: string, change: Partial<AssistantSession>) {
-    const patch = (session: AssistantSession) => session.id === id ? {...session,...change} : session;
-    setSessions(previous=>previous.map(patch));
-    setArchives(previous=>previous.map(patch));
-    setOpenedSession(previous=>previous ? patch(previous) : previous);
   }
   async function deleteSession(id:string){
     setDeletingIds(previous=>[...new Set([...previous,id])]);
-    try { await api(`/assistant/sessions/${encodeURIComponent(id)}`,{method:"DELETE"}); setSessions(previous=>previous.filter(session=>session.id!==id)); setArchives(previous=>previous.filter(session=>session.id!==id)); eventCache.current.delete(id); queuedTurns.current.delete(id); if(selectedSession.current===id)newConversation(); drafts.current.delete(id); void message.success(t("对话已删除","Conversation deleted")); }
+    try {
+      await api(`/assistant/sessions/${encodeURIComponent(id)}`, {method:'DELETE'});
+      refreshHistory();
+      setHistoryPage(previous => previous && {...previous,items:previous.items.filter(session => session.id !== id)});
+      eventCache.current.delete(id);
+      queuedTurns.current.delete(id);
+      if (selectedSession.current === id) newConversation();
+      drafts.current.delete(id);
+      void message.success(t('对话已删除','Conversation deleted'));
+    }
     catch(problem){ setError(errorText(problem,t)); void message.error(errorText(problem,t)); }
     finally { setDeletingIds(previous=>previous.filter(value=>value!==id)); }
   }
   function resetHistorySelection() {
     setSelectingHistory(false);
     setCheckedSessions([]);
+  }
+  function showHistoryPage(archived: boolean, offset = 0) {
+    resetHistorySelection();
+    if (archived === archivedView && offset === historyOffset) return;
+    ++historyRevision.current;
+    setHistoryPage(undefined);
+    setHistoryLoading(true);
+    setHistoryError('');
+    setArchivedView(archived);
+    setHistoryOffset(offset);
   }
   function toggleHistorySelection(id: string, checked: boolean) {
     setCheckedSessions(previous=>checked ? [...new Set([...previous,id])] : previous.filter(value=>value!==id));
@@ -1032,20 +895,20 @@ export function AssistantPanel({ compact = false, initialContext, initialPrompt,
     if (!ids.length || archiveWork.current) return;
     archiveWork.current=true;
     setArchiving(true);
-    ++archiveRevision.current;
     try {
       const result=await post<{items: {id: string; archived_at: string}[]; skipped: {id: string; reason: string}[]}>('/assistant/sessions/archive', {session_ids:ids,archived});
-      ++archiveRevision.current;
+      refreshHistory();
       const applied=new Map(result.items.map(item=>[item.id,item.archived_at]));
-      const moved=(archived ? sessions : archives).filter(session=>applied.has(session.id)).map(session=>({...session,archived_at:applied.get(session.id)||undefined}));
-      setSessions(previous=>archived ? previous.filter(session=>!applied.has(session.id)) : [...moved,...previous.filter(session=>!applied.has(session.id))]);
-      setArchives(previous=>archived ? previous : previous.filter(session=>!applied.has(session.id)));
+      if (archivedView && historyOffset) {
+        setHistoryPage(undefined);
+        setHistoryOffset(0);
+      } else {
+        setHistoryPage(previous => previous && {...previous,items:previous.items.filter(session=>!applied.has(session.id))});
+      }
       setOpenedSession(previous=>previous && applied.has(previous.id) ? {...previous,archived_at:applied.get(previous.id)||undefined} : previous);
       resetHistorySelection();
-      if (archivedView) {setArchiveOffset(0);setArchiveRefresh(value=>value+1);}
       if (result.items.length) void message.success(archived ? t(`已归档 ${result.items.length} 个对话`, `Archived ${result.items.length} conversations`) : t(`已恢复 ${result.items.length} 个对话`, `Restored ${result.items.length} conversations`));
       if (result.skipped.length) void message.warning(t(`${result.skipped.length} 个对话正在响应或已不可用`, `${result.skipped.length} conversations are responding or unavailable`));
-      void refreshSessions(AbortSignal.timeout(10000)).catch(()=>{});
     } catch (problem) {
       void message.error(errorText(problem,t));
     } finally {
@@ -1055,25 +918,18 @@ export function AssistantPanel({ compact = false, initialContext, initialPrompt,
   }
   function historyContent() {
     const needle = search.trim().toLowerCase();
-    const visible=(archivedView ? archives : sessions).filter(session=>session.title.toLowerCase().includes(needle)||categoryLabel(session.category).toLowerCase().includes(needle));
-    const groups=[...new Set(visible.map(session=>session.category?.trim()||""))].sort((a,b)=>Number(!a)-Number(!b)||a.localeCompare(b));
+    const visible = (historyPage?.items ?? []).filter(session => session.title.toLowerCase().includes(needle));
+    const nextOffset = historyPage?.next_offset;
     const selectable=visible.filter(session=>session.status!=='running'&&!runningIds.includes(session.id)&&!deletingIds.includes(session.id)).map(session=>session.id);
     const checked=selectable.filter(id=>checkedSessions.includes(id));
     return <div className="lm-assistant-history">
       <div className="lm-assistant-history-actions">
-        <Button icon={<PlusOutlined />} aria-label={t('新对话', 'New conversation')} disabled={creating||archiving} onClick={() => {resetHistorySelection();setArchivedView(false);newConversation();}}>{t('新对话', 'New conversation')}</Button>
-        <Popover trigger="click" placement="bottomRight" content={<label className="lm-assistant-category-picker">
-          <span>{t('新对话分类', 'New conversation category')}</span>
-          <CategoryField className="lm-assistant-category-input" value={newCategory} options={categoryOptions} disabled={creating} onCommit={setNewCategory}
-            ariaLabel={t('新对话分类', 'New conversation category')} placeholder={t('选择或输入分类', 'Select or enter a category')} />
-        </label>}>
-          <Button type="text" icon={<FolderOutlined />} aria-label={t('设置新对话分类', 'Set new conversation category')} title={newCategory || t('设置新对话分类', 'Set new conversation category')} />
-        </Popover>
+        <Button icon={<PlusOutlined />} aria-label={t('新对话', 'New conversation')} disabled={creating||archiving} onClick={() => {showHistoryPage(false);newConversation();}}>{t('新对话', 'New conversation')}</Button>
       </div>
       <div className="lm-assistant-history-controls">
         <div className="lm-assistant-history-views" role="group" aria-label={t('会话列表','Conversation lists')}>
-          <button type="button" aria-pressed={!archivedView} disabled={archiving} onClick={()=>{resetHistorySelection();setArchivedView(false);}}>{t('对话','Conversations')}</button>
-          <button type="button" aria-pressed={archivedView} disabled={archiving} onClick={()=>{resetHistorySelection();setArchivedView(true);}}>{t('归档','Archived')}</button>
+          <button type="button" aria-pressed={!archivedView} disabled={archiving} onClick={()=>showHistoryPage(false)}>{t('对话','Conversations')}</button>
+          <button type="button" aria-pressed={archivedView} disabled={archiving} onClick={()=>showHistoryPage(true)}>{t('归档','Archived')}</button>
         </div>
         <Button type="text" size="small" aria-pressed={selectingHistory} disabled={archiving||(!selectingHistory&&!selectable.length)} onClick={()=>{if(selectingHistory)resetHistorySelection();else setSelectingHistory(true);}}>{selectingHistory?t('取消多选','Cancel selection'):t('多选','Select')}</Button>
       </div>
@@ -1082,13 +938,9 @@ export function AssistantPanel({ compact = false, initialContext, initialPrompt,
         <Checkbox indeterminate={!!checked.length&&checked.length<selectable.length} checked={!!selectable.length&&checked.length===selectable.length} disabled={archiving||!selectable.length} onChange={event=>setCheckedSessions(event.target.checked?selectable:[])}>{t('全选本页','Select page')}</Checkbox>
         <Button type="primary" size="small" loading={archiving} disabled={!checked.length} onClick={()=>void archiveSelection(checked,!archivedView)}>{archivedView?t(`恢复 ${checked.length}`,`Restore ${checked.length}`):t(`归档 ${checked.length}`,`Archive ${checked.length}`)}</Button>
       </div>}
-      <div className="lm-assistant-history-list" aria-busy={archivedView&&archiveLoading}>
-      {archivedView&&archiveError&&<Alert showIcon type="warning" title={archiveError} action={<Button size="small" onClick={()=>setArchiveRefresh(value=>value+1)}>{t('重试','Retry')}</Button>}/>}
-      {groups.map(category=>{
-        const items=visible.filter(session=>(session.category?.trim()||"")===category);
-        return <section className="lm-assistant-history-group" key={category||"uncategorized"}>
-          <header><span>{categoryLabel(category)}</span><small>{items.length}</small></header>
-          {items.map(session=>{
+      <div className="lm-assistant-history-list" key={`${archivedView}-${historyOffset}`} aria-busy={historyLoading}>
+        {historyError && <Alert showIcon type="warning" title={historyError} action={<Button size="small" onClick={refreshHistory}>{t('重试','Retry')}</Button>}/>}
+        {visible.map(session=>{
             const status=runningIds.includes(session.id)?'running':session.status;
             const deleting=deletingIds.includes(session.id), running=status==='running';
             return <div className={`lm-assistant-session-row ${sessionId===session.id?'active':''}`} key={session.id}>
@@ -1105,15 +957,18 @@ export function AssistantPanel({ compact = false, initialContext, initialPrompt,
                 <Button className="lm-assistant-session-delete" type="text" danger icon={<DeleteOutlined/>} loading={deleting} disabled={deleting||running} aria-label={t("删除对话","Delete conversation")}/>
               </Popconfirm>}
             </div>;
-          })}
-        </section>;
-      })}
-      {!visible.length && !(archivedView&&archiveError) && <div className="lm-assistant-history-empty">{archivedView&&archiveLoading?t('正在读取归档','Loading archives'):needle ? t('没有匹配的对话', 'No matching conversations') : archivedView?t('暂无归档对话','No archived conversations'):t('还没有对话', 'No conversations yet')}</div>}
+        })}
+        {!visible.length && !historyError && <div className="lm-assistant-history-empty">
+          {historyLoading ? t('正在读取对话','Loading conversations')
+            : needle ? t('没有匹配的对话','No matching conversations')
+            : archivedView ? t('暂无归档对话','No archived conversations') : t('还没有对话','No conversations yet')}
+        </div>}
       </div>
-      {!archivedView&&<footer className="lm-assistant-history-footer"><CategoryManager categories={managedCategories} onRequestDelete={requestDeleteCategory} onRequestRename={requestRenameCategory}/></footer>}
-      {archivedView&&(archiveOffset>0||nextArchiveOffset!=null)&&<footer className="lm-assistant-history-footer lm-assistant-history-pagination">
-        <Button type="text" size="small" disabled={archiveLoading||archiving||!archiveOffset} onClick={()=>{resetHistorySelection();setArchiveOffset(value=>Math.max(0,value-200));}}>{t('上一页','Previous')}</Button>
-        <Button type="text" size="small" disabled={archiveLoading||archiving||nextArchiveOffset==null} onClick={()=>{resetHistorySelection();setArchiveOffset(nextArchiveOffset??archiveOffset);}}>{t('下一页','Next')}</Button>
+      {(historyOffset > 0 || nextOffset != null) && <footer className="lm-assistant-history-pagination">
+        <Button type="text" size="small" disabled={historyLoading || archiving || !historyOffset}
+          onClick={() => showHistoryPage(archivedView, Math.max(0, historyOffset - HISTORY_PAGE_SIZE))}>{t('上一页','Previous')}</Button>
+        <Button type="text" size="small" disabled={historyLoading || archiving || nextOffset == null}
+          onClick={() => showHistoryPage(archivedView, nextOffset ?? historyOffset)}>{t('下一页','Next')}</Button>
       </footer>}
     </div>;
   }
@@ -1126,7 +981,7 @@ export function AssistantPanel({ compact = false, initialContext, initialPrompt,
   const workspaceTitle = selectedSessionData?.title || t('新对话', 'New conversation');
   const inspector = inspectorOpen && <WorkbenchInspector
     tab={inspectorTab} onTabChange={setInspectorTab} context={context} session={selectedSessionData}
-    categoryLabel={categoryLabel(selectedSessionData?.category)} running={sessionRunning} model={config?.model}
+    running={sessionRunning} model={config?.model}
     turns={turns} selectedArtifact={selectedArtifact}
     onSelectArtifact={id => { setSelectedArtifact(id); setInspectorTab('artifacts'); }}
     onOpenDashboard={(value, range) => { openDraft(value, range); if (inspectorInDrawer) setInspectorOpen(false); }}
@@ -1152,13 +1007,10 @@ export function AssistantPanel({ compact = false, initialContext, initialPrompt,
               aria-expanded={historyVisible} onClick={() => historyInDrawer ? setHistoryOpen(!historyOpen) : setHistoryCollapsed(!historyCollapsed)} />
           </Tooltip>
           <h2 title={workspaceTitle}>{workspaceTitle}</h2>
-          {selectedSessionData?.category && <span className="lm-workbench-category" title={selectedSessionData.category}>{selectedSessionData.category}</span>}
-          {selectedSessionData?.archived_at && <span className="lm-workbench-category">{t('已归档','Archived')}</span>}
+          {selectedSessionData?.archived_at && <span className="lm-workbench-archive-label">{t('已归档','Archived')}</span>}
           {selectedSessionData && <Popover key={selectedSessionData.id} title={t('编辑对话', 'Edit conversation')} trigger="click" placement="bottomLeft" content={<SessionHeaderEditor
-            title={selectedSessionData.title} category={selectedSessionData.category || ''}
-            options={categoryOptionsFor(selectedSessionData.category)} disabled={sessionRunning}
+            title={selectedSessionData.title} disabled={sessionRunning}
             onTitleCommit={title => void updateSessionTitle(selectedSessionData.id, title)}
-            onCategoryCommit={category => void updateSessionCategory(selectedSessionData.id, category)}
           />}>
             <Button className="lm-workbench-edit" type="text" icon={<EditOutlined />} aria-label={t('编辑对话', 'Edit conversation')} disabled={sessionRunning} />
           </Popover>}
@@ -1271,39 +1123,6 @@ export function AssistantPanel({ compact = false, initialContext, initialPrompt,
       size="min(378px, 100vw)" destroyOnHidden>{inspector}</Drawer>}
     {historyInDrawer && <Drawer title={t('对话历史', 'Conversation history')} className="lm-assistant-history-drawer" open={historyOpen} onClose={() => setHistoryOpen(false)}
       size="min(378px, 100vw)" destroyOnHidden>{historyContent()}</Drawer>}
-    <Modal
-      open={!!categoryRename}
-      title={t("重命名分类","Rename category")}
-      onCancel={()=>{if(!renamingCategory)setCategoryRename(undefined);}}
-      confirmLoading={renamingCategory}
-      okText={t("重命名","Rename")}
-      cancelText={t("取消","Cancel")}
-      destroyOnHidden
-      onOk={()=>void renameCategory()}
-      okButtonProps={{disabled:!categoryRename?.next.trim()||categoryRename.next.trim()===categoryRename.value||(new TextEncoder().encode(categoryRename.next.trim())).length>32}}
-    >
-      {categoryRename&&<div className="lm-assistant-category-rename">
-        <p><strong>{categoryRename.value}</strong></p>
-        <Input aria-label={t('新分类名','New category name')} value={categoryRename.next} onChange={event=>setCategoryRename({...categoryRename,next:event.target.value})} placeholder={t('输入新分类名','Enter a new category name')} />
-        <Alert showIcon type="info" title={categoryRename.count?t(`有 ${categoryRename.count} 个对话将使用新分类`,`${categoryRename.count} conversations will use the new category`):t('该分类当前没有对话','No conversations currently use this category')} description={t('目标分类已存在时会合并。对话、消息和附件都会保留。','Existing target categories are merged. Conversations, messages and attachments are preserved.')} />
-      </div>}
-    </Modal>
-    <Modal
-      open={!!categoryDelete}
-      title={t("删除分类","Delete category")}
-      onCancel={()=>{if(!deletingCategory)setCategoryDelete(undefined);}}
-      confirmLoading={deletingCategory}
-      okText={t("删除分类","Delete category")}
-      cancelText={t("取消","Cancel")}
-      okButtonProps={{danger:true}}
-      destroyOnHidden
-      onOk={()=>void deleteCategory()}
-    >
-      {categoryDelete&&<div className="lm-assistant-category-delete-confirm">
-        <p><strong>{categoryDelete.value}</strong></p>
-        {categoryDelete.count?<Alert showIcon type="warning" title={t(`有 ${categoryDelete.count} 个对话将变为未分类`,`${categoryDelete.count} conversations will become uncategorized`)} description={t('对话、消息和附件都会保留。','Conversations, messages and attachments are preserved.')} />:<Alert showIcon type="info" title={t('该分类当前没有对话','No conversations currently use this category')} description={t('确认后会从新对话建议中移除。','It will be removed from new-conversation suggestions after confirmation.')} />}
-      </div>}
-    </Modal>
     <Modal open={!!draft} title={t("审阅大盘草稿","Review dashboard draft")} width={880} onCancel={() => { if (!draftSaving) { previewController.current?.abort(); setDraft(null); } }} footer={<Space><Button onClick={() => void previewDraft()} loading={previewing} disabled={draftSaving}>{t("运行查询预览","Run query preview")}</Button><Button onClick={() => { previewController.current?.abort(); setDraft(null); }} disabled={draftSaving}>{t("取消","Cancel")}</Button><Button type="primary" onClick={() => void saveDraft()} loading={draftSaving} disabled={previewing || !draft?.title.trim()}>{t("确认保存大盘","Save dashboard")}</Button></Space>} destroyOnHidden>{draft && <div className="lm-assistant-draft"><Alert type="info" title={t("检查查询和面板配置，确认后保存","Review queries and panel settings, then confirm to save")} showIcon />{draft.range && <p className="lm-assistant-draft-range">{t("分析时间（UTC）：","Analysis time (UTC): ")}{draft.range.from} → {draft.range.to}</p>}<label>{t("大盘名称","Dashboard name")}<Input value={draft.title} onChange={event => setDraft({ ...draft, title: event.target.value })} /></label>{draft.panels.map((panel, index) => <div className="lm-assistant-draft-panel" key={panel.id ?? index}><div className="lm-assistant-draft-panel-title"><Input value={panel.title} onChange={event => updatePanel(index, { title: event.target.value })} /><Select value={panel.type} options={['timeseries', 'bar', 'pie', 'stat', 'table', 'heatmap', 'gauge'].map(type => ({ value: type, label: type }))} onChange={type => updatePanel(index, { type })} /></div>{panel.queries.map((query, queryIndex) => <div className="lm-assistant-draft-query" key={query.refId}><span>{t("查询","Query")}{query.refId}</span><Input.TextArea value={query.sql} rows={4} onChange={event => updatePanel(index, { queries: panel.queries.map((item, itemIndex) => itemIndex === queryIndex ? { ...item, sql: event.target.value } : item) })} /></div>)}{preview[index]?.results.map(result => <div key={result.refId}><Space><Tag color={result.status === 'error' ? 'error' : 'success'}>{result.refId} · {result.status}</Tag><small>{result.elapsed_ms} ms</small>{result.truncated && <Tag color="warning">{t("结果已截断","Results truncated")}</Tag>}</Space>{result.error && <Alert type="error" title={result.error} />}{result.frames.map((frame, frameIndex) => <Table key={frameIndex} size="small" scroll={{ x: true }} pagination={{ pageSize: 5, size: 'small' }} columns={frame.columns.map((column, columnIndex) => ({ title: column.name, key: column.name, render: (_: unknown, row: unknown[]) => readable(row[columnIndex]) }))} dataSource={frame.rows} rowKey={(_, rowIndex) => String(rowIndex)} />)}</div>)}</div>)}{draftError && <Alert type="error" title={draftError} showIcon />}</div>}</Modal>
   </div>;
 }

@@ -38,21 +38,17 @@
 
 .lm-assistant-history-actions {
   display: flex;
-  gap: 6px;
-}
-
-.lm-assistant-history-actions > .ant-btn:first-child {
-  flex: 1;
-  justify-content: flex-start;
-  padding-inline: 10px;
-  color: var(--lm-text);
-  font-weight: 580;
-  box-shadow: none;
 }
 
 .lm-assistant-history-actions > .ant-btn {
+  flex: 1;
+  justify-content: flex-start;
   min-height: 36px;
+  padding-inline: 10px;
   border-radius: 8px;
+  color: var(--lm-text);
+  font-weight: 580;
+  box-shadow: none;
 }
 
 .lm-assistant-history-search.ant-input-affix-wrapper {
@@ -136,14 +132,8 @@
   scrollbar-width: thin;
 }
 
-.lm-assistant-history-group + .lm-assistant-history-group {
-  margin-top: 12px;
-}
-
-.lm-assistant-history-group > header {
-  min-height: 23px;
-  text-transform: none;
-  letter-spacing: normal;
+.lm-assistant-session-row + .lm-assistant-session-row {
+  margin-top: 2px;
 }
 
 .lm-assistant-session-row {
@@ -184,17 +174,9 @@
   height: 32px;
 }
 
-.lm-assistant-history-footer {
+.lm-assistant-history-pagination {
   padding-top: 5px;
   border-top: 1px solid var(--lm-border);
-}
-
-.lm-assistant-history-footer .lm-assistant-category-manage {
-  min-height: 34px;
-}
-
-.lm-assistant-category-picker {
-  min-width: min(220px, 65vw);
 }
 
 .lm-assistant-main {
@@ -246,7 +228,7 @@
 }
 
 .lm-workbench-model,
-.lm-workbench-category {
+.lm-workbench-archive-label {
   min-width: 0;
   max-width: 15ch;
   overflow: hidden;
@@ -264,16 +246,14 @@
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
 }
 
-.lm-workbench-category {
+.lm-workbench-archive-label {
   flex: 0 1 auto;
   padding-inline-start: 8px;
   border-inline-start: 1px solid var(--lm-border);
 }
 
 .lm-session-header-editor {
-  grid-template-columns: 1fr;
   width: min(300px, 76vw);
-  gap: 8px;
 }
 
 .lm-assistant-page-context {
@@ -670,7 +650,7 @@
   .lm-assistant { --assistant-gutter: 13px; }
   .lm-workbench-head { min-height: 52px; padding-inline: 7px; gap: 4px; }
   .lm-workbench-title { gap: 4px; }
-  .lm-workbench-category,
+  .lm-workbench-archive-label,
   .lm-workbench-model,
   .lm-assistant-input-hint { display: none; }
   .lm-assistant-ideas { grid-template-columns: minmax(0, 1fr); }

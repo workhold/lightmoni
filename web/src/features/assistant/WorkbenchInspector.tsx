@@ -13,7 +13,6 @@ export interface WorkbenchInspectorProps {
   onTabChange:(tab:WorkbenchTab)=>void;
   context:AssistantContext;
   session?:AssistantSession;
-  categoryLabel:string;
   running:boolean;
   model?:string;
   turns:TurnView[];
@@ -95,7 +94,7 @@ function buildArtifacts(turns:TurnView[],t:Translator):WorkbenchArtifact[]{
 
 function Chip({label,value}:{label:string;value:string}){return <span className="lm-inspector-chip"><small>{label}</small><strong>{value}</strong></span>;}
 
-export default function WorkbenchInspector({tab,onTabChange,context,session,categoryLabel,running,model,turns,selectedArtifact,onSelectArtifact,onOpenDashboard,onUseSql,onCopySql,onNavigate}:WorkbenchInspectorProps){
+export default function WorkbenchInspector({tab,onTabChange,context,session,running,model,turns,selectedArtifact,onSelectArtifact,onOpenDashboard,onUseSql,onCopySql,onNavigate}:WorkbenchInspectorProps){
  const {t}=useI18n();
  const artifacts=useMemo(()=>buildArtifacts(turns,t),[turns,t]);
  const active=artifacts.find(item=>item.id===selectedArtifact)||artifacts[0];
@@ -119,7 +118,6 @@ export default function WorkbenchInspector({tab,onTabChange,context,session,cate
     <Tag color={running?'processing':'default'}>{running?t('运行中','Running'):(session?.status==='needs_action'?t('待确认','Needs review'):session?.status==='failed'?t('失败','Failed'):t('空闲','Idle'))}</Tag>
   </div>
   <div className="lm-inspector-meta">
-    <Chip label={t('分类','Category')} value={categoryLabel}/>
     <Chip label={t('模型','Model')} value={model||t('未配置','Not configured')}/>
     <Chip label={t('时间范围','Range')} value={range}/>
   </div>
