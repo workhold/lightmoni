@@ -18,4 +18,4 @@
 ## 验证及交付
 
 - [X] T007 编写 `runtime/test/assistant-platform-actions.test.ts` 和对话浏览器验收，覆盖全路径、冲突、重复、访问约束及中断。
-- [ ] T008 发布统一版本，经 GitHub、Docker 固定标签及线上验收，结果记入 `specs/245-assistant-platform-actions/validation.md`。
+- [X] T008 发布统一版本，经 GitHub、Docker 固定标签及线上验收，结果记入 `specs/245-assistant-platform-actions/validation.md`。
