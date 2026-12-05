@@ -32,7 +32,6 @@ import { DashboardReadService } from "../src/domains/dashboard-read.js";
 import { ExecutionGrantRegistry } from "../src/capabilities/execution-grants.js";
 import { InstrumentationService } from "../src/assistant/instrumentation.js";
 import { Store as UsageStore } from "../src/assistant/usage.js";
-import { registerAssistant } from "../src/assistant/index.js";
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -283,8 +282,8 @@ test("dashboard capabilities expose real catalog, details and versions through t
  try{
   const custom=dashboards.insert(normalizeDashboard({title:"Business",description:"Custom dashboard",panels:[],variables:[]}));
   const key=f.access.createToken(f.user,{name:"Dashboards",scopes:["dashboards.read","dashboards.detail.read"],host_ids:null});await client.connect(new StreamableHTTPClientTransport(new URL(f.endpoint),{requestInit:{headers:{authorization:"Bearer "+key.token}}}));
-  const tools=await client.listTools();for(const name of ["lightmoni_dashboards_list","lightmoni_dashboards_get","lightmoni_dashboards_versions"])assert.ok(tools.tools.some(t=>t.name===name),name);
-  assert.equal(tools.tools.some(t=>/save|copy|delete|draft/.test(t.name)),false);
+  const tools=await client.listTools();for(const name of ["lightmoni_dashboards_list","lightmoni_dashboards_get","lightmoni_dashboards_versions","lightmoni_dashboards_draft"])assert.ok(tools.tools.some(t=>t.name===name),name);
+  assert.equal(tools.tools.some(t=>/save|copy|delete/.test(t.name)),false);
   const listed=await client.callTool({name:"lightmoni_dashboards_list",arguments:{scope:"custom"}});assert.equal((listed.structuredContent as any).data.items[0].id,custom.id);
   const detail=await client.callTool({name:"lightmoni_dashboards_get",arguments:{id:custom.id}});assert.equal((detail.structuredContent as any).data.dashboard.description,"Custom dashboard");
   const versions=await client.callTool({name:"lightmoni_dashboards_versions",arguments:{id:custom.id}});assert.equal((versions.structuredContent as any).data.versions[0].revision,1);

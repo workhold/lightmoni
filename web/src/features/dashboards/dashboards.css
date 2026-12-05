@@ -26,7 +26,7 @@
 
 /* Grafana dashboard structure; surface colors are overridden in dashboard-dark.css. */
 .lm-dashboard-page{--dashboard-border:#dfe3e9;--dashboard-muted:#667080;--dashboard-surface:#fff;--dashboard-accent:#2563eb}
-.lm-dashboard-list{min-width:0}.lm-dashboard-list-title.ant-btn{max-width:235px;padding-left:0;padding-right:0}.lm-dashboard-list-title.ant-btn>span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.lm-dashboard-catalog-loading{display:flex;align-items:center;gap:10px;padding:20px 0;color:var(--lm-muted);font-size:13px}
+.lm-dashboard-list{min-width:0}.lm-dashboard-list-title.ant-btn{max-width:235px;padding-left:0;padding-right:0}.lm-dashboard-list-title.ant-btn>span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .lm-dashboard-header{display:flex;align-items:center;justify-content:space-between;gap:16px;min-height:56px;margin-bottom:0!important;padding:0 0 12px;border-bottom:1px solid var(--dashboard-border)}
 .lm-dashboard-header{margin-bottom:12px!important}.lm-dashboard-actions>.lm-dashboard-time-tools{flex:0 1 auto;margin:0 4px 0 0}.lm-dashboard-actions>.lm-dashboard-time-tools .lm-dashboard-time-trigger{min-width:148px}.lm-dashboard-actions{min-width:0}.lm-dashboard-actions>.lm-dashboard-time-tools .lm-dashboard-refresh-group>.ant-select{width:86px}
 @media(max-width:650px){.lm-dashboard-actions>.lm-dashboard-time-tools{width:100%;flex-basis:100%;margin:0;justify-content:flex-end}.lm-dashboard-actions{justify-content:flex-end}.lm-dashboard-actions>.lm-dashboard-time-tools .lm-dashboard-time-trigger{flex:1}}

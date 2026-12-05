@@ -70,9 +70,104 @@ export function compactAssistantCatalog(
   return output;
 }
 const querySchema = obj(
-  { refId: string, sql: string, params: { type: "object" } },
+  { refId: { ...string, maxLength: 48 }, sql: { ...string, maxLength: 16000, contentMediaType: "application/sql" },
+    params: { type: "object", additionalProperties: true } },
   ["refId", "sql"],
 );
+export const dashboardDraftSchema = obj(
+  {
+    title: { ...string, maxLength: 200 },
+    description: { ...string, maxLength: 2000 },
+    panels: {
+      type: "array",
+      maxItems: 12,
+      items: obj(
+        {
+          id: string,
+          title: string,
+          type: {
+            type: "string",
+            enum: [
+              "timeseries",
+              "bar",
+              "pie",
+              "stat",
+              "table",
+              "heatmap",
+              "gauge",
+            ],
+          },
+          queries: { type: "array", items: querySchema },
+          options: { type: "object", additionalProperties: true },
+          grid: obj({
+            x: { type: "integer", minimum: 0, maximum: 10 },
+            y: { type: "integer", minimum: 0 },
+            w: { type: "integer", minimum: 2, maximum: 12, description: "The sum of x and w must be at most 12." },
+            h: { type: "integer", minimum: 3, maximum: 40 },
+          }),
+        },
+        ["title", "type", "queries"],
+      ),
+    },
+  },
+  ["title", "panels"],
+);
+
+export function prepareDashboardDraft(raw: unknown) {
+  const input = object(raw, ["title", "description", "panels"]);
+  const title = text(input.title),
+    description = text(input.description);
+  if (
+    !title.trim() ||
+    bytes(title) > 200 ||
+    bytes(description) > 2000 ||
+    !Array.isArray(input.panels) ||
+    input.panels.length < 1 ||
+    input.panels.length > 12
+  )
+    throw Error("draft requires a title and 1 to 12 panels");
+  const panels = input.panels.map((panel: any) => {
+    object(panel, ["id", "title", "type", "queries", "options", "grid"]);
+    if (
+      ![
+        "timeseries",
+        "bar",
+        "pie",
+        "stat",
+        "table",
+        "heatmap",
+        "gauge",
+      ].includes(panel.type) ||
+      !text(panel.title).trim() ||
+      !Array.isArray(panel.queries) ||
+      !panel.queries.length ||
+      panel.queries.length > 8
+    )
+      throw Error(
+        "every panel needs a supported visualization, title and queries",
+      );
+    for (const query of panel.queries) {
+      object(query, ["refId", "sql", "params"]);
+      if (
+        !text(query.refId) ||
+        !text(query.sql).trim() ||
+        bytes(query.sql) > 16000
+      )
+        throw Error("every draft query requires refId and SQL");
+    }
+    if (
+      panel.options != null &&
+      (typeof panel.options !== "object" || Array.isArray(panel.options))
+    )
+      throw Error("invalid tool input");
+    const { grid, ...fields } = panel;
+    return validDashboardGrid(grid) ? { ...fields, grid } : fields;
+  });
+  const dashboard = normalizeDashboard({ title, description, panels });
+  const draft = { title: dashboard.title, description: dashboard.description, panels: dashboard.panels };
+  return { draft, saved: false, requires_review: true };
+}
+
 export interface MonitoringToolOptions {
   telemetry?: TelemetryService;
   codeTask?: {
@@ -155,101 +250,10 @@ export function monitoringTools(
     },
     {
       name: "draft_dashboard",
-      description:
-        "Propose a reviewable dashboard draft. This tool does NOT save it. Include concrete queries over verified tables; users will preview and explicitly save through the dashboard editor.",
+      description: "Prepare a dashboard draft with concrete queries over verified tables. The dashboard editor can preview and save the draft.",
       effect: "draft",
-      schema: obj(
-        {
-          title: string,
-          description: string,
-          panels: {
-            type: "array",
-            maxItems: 12,
-            items: obj(
-              {
-                id: string,
-                title: string,
-                type: {
-                  type: "string",
-                  enum: [
-                    "timeseries",
-                    "bar",
-                    "pie",
-                    "stat",
-                    "table",
-                    "heatmap",
-                    "gauge",
-                  ],
-                },
-                queries: { type: "array", items: querySchema },
-                options: { type: "object" },
-                grid: obj({
-                  x: { type: "integer", minimum: 0, maximum: 10 },
-                  y: { type: "integer", minimum: 0 },
-                  w: { type: "integer", minimum: 2, maximum: 12, description: "The sum of x and w must be at most 12." },
-                  h: { type: "integer", minimum: 3, maximum: 40 },
-                }),
-              },
-              ["title", "type", "queries"],
-            ),
-          },
-        },
-        ["title", "panels"],
-      ),
-      execute: async (input) => {
-        object(input, ["title", "description", "panels"]);
-        const title = text(input.title),
-          description = text(input.description);
-        if (
-          !title.trim() ||
-          bytes(title) > 200 ||
-          bytes(description) > 2000 ||
-          !Array.isArray(input.panels) ||
-          input.panels.length < 1 ||
-          input.panels.length > 12
-        )
-          throw Error("draft requires a title and 1 to 12 panels");
-        const panels = input.panels.map((panel: any) => {
-          object(panel, ["id", "title", "type", "queries", "options", "grid"]);
-          if (
-            ![
-              "timeseries",
-              "bar",
-              "pie",
-              "stat",
-              "table",
-              "heatmap",
-              "gauge",
-            ].includes(panel.type) ||
-            !text(panel.title).trim() ||
-            !Array.isArray(panel.queries) ||
-            !panel.queries.length ||
-            panel.queries.length > 8
-          )
-            throw Error(
-              "every panel needs a supported visualization, title and queries",
-            );
-          for (const query of panel.queries) {
-            object(query, ["refId", "sql", "params"]);
-            if (
-              !text(query.refId) ||
-              !text(query.sql).trim() ||
-              bytes(query.sql) > 16000
-            )
-              throw Error("every draft query requires refId and SQL");
-          }
-          if (
-            panel.options != null &&
-            (typeof panel.options !== "object" || Array.isArray(panel.options))
-          )
-            throw Error("invalid tool input");
-          const { grid, ...fields } = panel;
-          return validDashboardGrid(grid) ? { ...fields, grid } : fields;
-        });
-        const dashboard = normalizeDashboard({ title, description, panels });
-        const draft = { title: dashboard.title, description: dashboard.description, panels: dashboard.panels };
-        return { draft, saved: false, requires_review: true };
-      },
+      schema: dashboardDraftSchema,
+      execute: async (input) => prepareDashboardDraft(input),
     },
   ];
   if (options.instrumentation) {

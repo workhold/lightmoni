@@ -1,10 +1,10 @@
 export {default as DataPage} from './DataPage';
 import {useEffect,useState} from 'react';
 import {Link,useSearchParams} from 'react-router-dom';
-import {ArrowRightOutlined,PlusOutlined} from '@ant-design/icons';
-import {Alert,Button,Divider,Form,Input,Select,Space,Spin,Table,Tag,Typography} from '../shared/ui';
+import {ArrowRightOutlined} from '@ant-design/icons';
+import {Alert,Button,Divider,Form,Input,Select,Space,Spin} from '../shared/ui';
 import {api,post} from '../shared/api';
-import {type CatalogTable,type User} from '../shared/types';
+import type {CatalogTable,User} from '../shared/types';
 import {useI18n} from '../shared/i18n';
 export const defaultRange=()=>({from:new Date(Date.now()-3600000).toISOString(),to:new Date().toISOString()});
 const errorText=(e:unknown,fallback:string)=>e instanceof Error?e.message:fallback;
@@ -52,12 +52,6 @@ export function OverviewPage(){
   {error&&<Alert type="error" title={error}/>}
   <div className="lm-stats">{stats.map(({id,label,value})=><div className="lm-stat" key={id}><span>{label}</span><strong>{value??'—'}</strong></div>)}</div>
   <div className="lm-template-grid">{entries.map(({title,description,url,action})=><div className="lm-template" key={url}><h3>{title}</h3><p>{description}</p><Link to={url}><Button type="link" style={{padding:0}} icon={<ArrowRightOutlined/>}>{action}</Button></Link></div>)}</div>
-  <div className="lm-surface" style={{marginTop:24}}><div className="lm-content-toolbar"><h2>{t('已接入的数据','Connected data')}</h2><Link to="/data"><Button type="primary" icon={<PlusOutlined/>}>{t('接入数据','Connect data')}</Button></Link></div><Table rowKey="id" dataSource={data?.tables??[]} scroll={{x:560}} pagination={{pageSize:8}} columns={[
-   {title:t('数据表','Data table'),dataIndex:'name',render:(v:string)=><Typography.Text code>{v}</Typography.Text>},
-   {title:t('类型','Type'),dataIndex:'kind',render:(v:string)=><Tag>{v}</Tag>},
-   {title:t('服务','Services'),dataIndex:'services',render:(v:string[])=>v.join(' · ')},
-   {title:t('告警组','Alert group'),dataIndex:'alert_group_id',render:(v:string)=>v||t('尚未绑定','Not linked')},
-  ]}/></div>
  </div>;
 }
 export {default as AgentsPage} from './AgentsPage';

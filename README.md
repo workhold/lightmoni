@@ -296,7 +296,7 @@ LightMoni 自有代码使用 [Apache-2.0](LICENSE) 许可证。第三方代码�
 
 ### 系统自监控
 
-系统遥测统一写入 `lightmoni_log` / `lightmoni_metric_*`，以 component 区分 center/agent/sdk，并创建「系统监控 · 上报中心 / 执行节点 / SDK」大盘。系统表通过标准查询、日志浏览和图表告警使用；首次初始化之后保留大盘编辑，也不会在重启时重新创建用户主动删除的大盘。
+系统遥测按 `component` 区分中心、执行节点和 SDK，可通过日志探索、图表和告警查看。系统自动上报表的公开表名、字段和 SQL 示例见 [系统自动上报表](docs/system-telemetry.md)。内置大盘首次初始化后保留编辑和主动删除的结果。
 
 当前为首次正式发布基线，SQLite 直接创建最终结构，不包含历史迁移 SQL；无基线标记的开发数据库会明确拒绝启动。旧开发数据由管理员备份后使用新数据目录重建，程序不会自动删除。清理范围与验收见 [SDD081](specs/081-prerelease-cleanup/validation.md)。
 

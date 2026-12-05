@@ -48,6 +48,7 @@ import { backupDefinition } from "../operations/backups.js";
 import { ReleaseArtifactStore } from "../deployment/artifact-store.js";
 import { registerAssistant } from "../assistant/index.js";
 import { platformOperations } from "../assistant/platform-operations.js";
+import { PlatformPlans } from "../assistant/platform-actions.js";
 import { registerDashboards } from "../domains/dashboards.js";
 import { registerLogs } from "../domains/logs.js";
 import { registerAlerts } from "../domains/alerts.js";
@@ -242,7 +243,11 @@ export async function createApp(cfg: Config) {
       return { get: <T>(key: string) => { const saved = store.get<string>(key); return saved ? JSON.parse(deps.decrypt(saved)) as T : undefined; },
         put: (key, value) => store.put(key, deps.encrypt(JSON.stringify(value))) };
     })() }) : undefined;
-    const capabilities = new CapabilityDispatcher(deps, capabilityAccess, {taskCenter, alerts:alertCapabilities, alertProposals, telemetry, logs:logReads, traces:traceReads, deployments:serviceDeployments, operations, operationSchedules, machines:managedMachines, dashboards:dashboardReads, instrumentation, executionGrants});
+    const platformPlans = new PlatformPlans(deps, platformOperations(db, {
+      machines: managedMachines, services: serviceDeployments, schedules: operationSchedules, dashboards,
+    }), capabilityAccess, executionGrants);
+    if (mcpAccess) platformPlans.registerExternalReview();
+    const capabilities = new CapabilityDispatcher(deps, capabilityAccess, {taskCenter, alerts:alertCapabilities, alertProposals, telemetry, logs:logReads, traces:traceReads, deployments:serviceDeployments, operations, operationSchedules, machines:managedMachines, dashboards:dashboardReads, instrumentation, executionGrants, platformPlans});
     if (mcpAccess) registerMcpServiceAccounts(deps, mcpAccess, capabilities.definitions);
     registerCapabilities(deps, capabilities, capabilityAccess, mcpAccess);
     if (mcpAccess) modules.push(registerMcpTransport(deps, mcpAccess, capabilities));
@@ -258,7 +263,7 @@ export async function createApp(cfg: Config) {
         ...(instrumentation ? {instrumentationService: instrumentation} : {}),
         capabilities,
         taskProposals: capabilities.proposals,
-        platformActions: platformOperations(db, { machines: managedMachines, services: serviceDeployments, schedules: operationSchedules, dashboards }),
+        platformPlans,
       }),
     );
     if (cfg.monitor !== false) {

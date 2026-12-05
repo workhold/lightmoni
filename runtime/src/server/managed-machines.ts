@@ -242,7 +242,7 @@ export interface HostAssistantOperations {
   setDefaultCredential(machineID: string, accountID: string, credentialID: string, actorID: string): void;
   removeAccount(machineID: string, accountID: string, actorID: string): void;
   docker: ReturnType<typeof registerMachineDocker>;
-  prepareUninstallation(machineID: string, input: { credential_id?: string; mode?: "standard" | "recovery"; reason: string; purge?: boolean }, actorID: string, signal: AbortSignal): Promise<Record<string, any>>;
+  prepareUninstallation(machineID: string, input: { credential_id?: string; mode?: "standard" | "recovery"; reason: string; purge?: boolean }, actorID: string, signal: AbortSignal, bind?: (id: string) => void): Promise<Record<string, any>>;
   getUninstallation(machineID: string, operationID: string): Record<string, any>;
 }
 
@@ -1059,9 +1059,9 @@ export function registerManagedMachines(deps: Dependencies, options: ManagedMach
     if(result.privilege.credential_binding_revision!==sshCredentialRevision(credential))fail(409,'SSH 检查的账户或凭据已变化，请重新检查');
     return result;
   };
-  const uninstallations = registerMachineUninstallations(deps, { get, idle, revision: targetRevision, checked, credential: sshCredential, authentication, markCredentialUsed, busy, runner: runSSH, safe, revokeUnifiedRuntime(machineID,actor,operationID){if(!executorStore)fail(409,'agent_execution_store_unavailable');executorStore.revokeUnifiedRuntime(machineID,actor,operationID,true);} });
+  const uninstallations = registerMachineUninstallations(deps, { get, idle, revision: targetRevision, checked, credential: sshCredential, authentication, markCredentialUsed, busy, runner: runSSH, safe, revokeUnifiedRuntime(machineID,actor,operationID){if(!executorStore)fail(409,'agent_execution_store_unavailable');executorStore.revokeUnifiedRuntime(machineID,actor,operationID,true);} }, options.executionGrants);
   const agentUpdates = registerMachineAgentUpdates(deps, { get, idle, revision: targetRevision, credential: sshCredential, authentication, markCredentialUsed, busy, runner: runSSH, safe, executionStatus: machineID => executorStore?.getStatus(machineID) }, {
-    credentials: options.agentCredentials, downloadsDir: options.downloadsDir ?? join(process.cwd(), "downloads"), dataDir: options.dataDir ?? join(process.cwd(), ".local-dev"),
+    credentials: options.agentCredentials, downloadsDir: options.downloadsDir ?? join(process.cwd(), "downloads"), dataDir: options.dataDir ?? join(process.cwd(), ".local-dev"), executionGrants: options.executionGrants,
     pollIntervalMs: options.updatePollIntervalMs, healthTimeoutMs: options.updateHealthTimeoutMs, drainTimeoutMs: options.updateDrainTimeoutMs,
   });
   registerMachineStateRecovery(deps, { get, idle, revision: targetRevision, credential: sshCredential, authentication, markCredentialUsed, busy, runner: runSSH, safe });
@@ -1450,12 +1450,12 @@ export function registerManagedMachines(deps: Dependencies, options: ManagedMach
       releaseBusy(machineID, actorID, reason);
     },
     createAccount, setDefaultAccount, setDefaultCredential, removeAccount, docker: dockerInstallations,
-    async prepareUninstallation(machineID, input, actorID, signal) {
+    async prepareUninstallation(machineID, input, actorID, signal, bind) {
       requireActiveAdmin(actorID);
       const selected = sshCredential(machineID, input.credential_id);
       const check = await checkSSH(machineID, { credential_id: selected.credential.id }, actorID, signal);
       requireActiveAdmin(actorID);
-      return uninstallations.prepare(machineID, { ...input, check_id: check.id, credential_id: selected.credential.id }, actorID, signal);
+      return uninstallations.prepare(machineID, { ...input, check_id: check.id, credential_id: selected.credential.id }, actorID, signal, undefined, bind);
     },
     getUninstallation: uninstallations.get,
   };
