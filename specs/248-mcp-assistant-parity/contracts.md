@@ -7,3 +7,7 @@
 领域授权取 `platform.propose` 与动作所需权限的交集。涉及本地大盘、服务和运维计划的操作需要明确的安装级授权。主机动作只接受已登记且在 grant 范围内的主机。个人令牌和 OAuth 共用上述契约。Agent 更新、卸载与批量动作准备原生计划，回执状态为 `awaiting_native_approval` 并提供原记录链接。原生审批和派发继续核验同一授权。普通会话能力与会话内展示保持兼容。
 
 `lightmoni_service_preflight_start` 排队或返回当前固定预检。`lightmoni_service_preflight_get` 读取当前或指定 ID 的观测结果。只有最新并明确就绪的观测可作为已准备的部署证据。上传的制品通过原生大小、摘要、清单与发行校验。部署提案和执行复用既有 `lightmoni_deployments_plan`、`lightmoni_deployments_get` 与原生审批。
+
+## 侧栏导航
+
+「监控分析」依次显示「系统监控」「监控大盘」「日志探索」「告警中心」。管理员与成员均可通过 `/system/monitoring` 打开系统监控。
