@@ -9,12 +9,20 @@ await mkdir(output,{recursive:true});
 const user={id:'fixture-user',name:'Fixture',role:'admin'};
 const config={enabled:true,model:'fixture-model',base_url:'https://fixture.invalid/v1',has_key:false,code_tasks_enabled:false};
 const now='2026-11-19T00:00:00Z';
+const earlier='2026-11-18T10:00:00Z';
+function historySession(id,title,updated_at,options={}){
+ return {id,user_id:user.id,title,category:'',created_at:'2026-11-01T00:00:00Z',updated_at,status:'idle',messages:[],events:[],...options};
+}
 const sessions=new Map([
- ['needs-review',{id:'needs-review',user_id:user.id,title:'Approval needed',category:'Review',created_at:now,updated_at:now,status:'needs_action',messages:[],events:[]}],
- ['failed',{id:'failed',user_id:user.id,title:'Failed analysis',category:'',created_at:now,updated_at:now,status:'failed',messages:[],events:[]}],
- ['partial',{id:'partial',user_id:user.id,title:'Running category',category:'Partial',created_at:now,updated_at:now,status:'running',messages:[],events:[]}],
-]);
-const turns=[];const cancels=[];const active=new Map();active.set('partial',{});const errors=[];
+ historySession('needs-review','Approval needed',earlier,{category:'Review',status:'needs_action'}),
+ historySession('failed','Failed analysis',now,{status:'failed'}),
+ historySession('partial','Running analysis',earlier,{category:'Partial',status:'running'}),
+ historySession('archive-earlier','Archived earlier','2026-11-18T09:00:00Z',{category:'A',archived_at:now}),
+ historySession('archive-recent','Archived recently','2026-11-18T11:00:00Z',{category:'Z',archived_at:now}),
+ ...Array.from({length:200},(_,index)=>historySession(`older-${index}`,`Older conversation ${index}`,new Date(Date.parse('2026-11-02T00:00:00Z')+index*60_000).toISOString())),
+].map(session=>[session.id,session]));
+const turns=[];const cancels=[];const active=new Map();const errors=[];
+const sessionCreates=[];const sessionUpdates=[];
 const runtimeActions=[];
 const sshCommands=new Map(), sshActions=[];
 const sshBatches=new Map(), batchActions=[], rolloutActions=[];
@@ -40,10 +48,12 @@ const runtimePlans=new Map([
  credential_id:'original-binding',ssh_account:{id:'account',username:'fixture',revision:1},
  steps:['Change Agent permission mode'],
 }}]));
-let nextSession=0,nextTurn=0;
+let nextSession=0,nextTurn=0,lastActivity=Date.parse(now);
+function activityTime(){lastActivity+=1000;return new Date(lastActivity).toISOString();}
 function json(res,value,status=200){res.writeHead(status,{'content-type':'application/json'});res.end(JSON.stringify(value));}
 function writeEvent(session,turn,res,type,data={}){
- const event={sequence:session.events.length,session_id:session.id,turn_id:turn,type,timestamp:now,data};
+ const event={sequence:session.events.length,session_id:session.id,turn_id:turn,type,timestamp:activityTime(),data};
+ session.updated_at=event.timestamp;
  session.events.push(event);res.write(`data: ${JSON.stringify(event)}\n\n`);
 }
 const server=createServer(async(req,res)=>{
@@ -52,6 +62,7 @@ const server=createServer(async(req,res)=>{
   if(req.method==='GET'&&path==='/api/v1/setup')return json(res,{required:false});
   if(req.method==='GET'&&path==='/api/v1/auth/providers')return json(res,[]);
   if(req.method==='GET'&&path==='/api/v1/auth/me')return json(res,user);
+  if(req.method==='GET'&&path==='/api/v1/auth/profile')return json(res,{nickname:user.name,avatar_url:'',phone:'',email:''});
   if(req.method==='GET'&&path==='/api/v1/catalog/tables')return json(res,[]);
   const platform=path.match(/^\/api\/v1\/assistant\/sessions\/([^/]+)\/platform-plans\/([^/]+)(?:\/(apply))?$/);
   if(platform){
@@ -126,28 +137,36 @@ const server=createServer(async(req,res)=>{
     {id:'replacement-binding',method:'password',retention:'permanent',expires_at:'',username:'fixture',name:'Replacement account'},
    ]}]);
   if(req.method==='GET'&&path==='/api/v1/assistant/config')return json(res,config);
-  if(req.method==='GET'&&path==='/api/v1/assistant/sessions')return json(res,{items:[...sessions.values()].map(s=>({...s,status:active.has(s.id)?'running':s.status,messages:null,events:null}))});
+  if(req.method==='GET'&&path==='/api/v1/assistant/sessions'){
+   const archived=url.searchParams.get('archived')==='1', offset=Number(url.searchParams.get('offset')??0);
+   const ordered=[...sessions.values()].filter(session=>Boolean(session.archived_at)===archived)
+    .sort((a,b)=>Date.parse(b.updated_at)-Date.parse(a.updated_at)||a.id.localeCompare(b.id));
+   const items=ordered.slice(offset,offset+200).map(s=>({...s,status:active.has(s.id)?'running':s.status,messages:null,events:null}));
+   return json(res,{items,next_offset:offset+items.length<ordered.length?offset+items.length:null});
+  }
   if(req.method==='POST'&&path==='/api/v1/assistant/sessions'){
    let raw='';for await(const chunk of req)raw+=chunk;const input=JSON.parse(raw);
-   const id=`new-${++nextSession}`,session={id,user_id:user.id,title:input.title,category:input.category||'',created_at:now,updated_at:now,status:'idle',messages:[],events:[]};sessions.set(id,session);return json(res,session,201);
+   sessionCreates.push(input);
+   const id=`new-${++nextSession}`, timestamp=activityTime();
+   const session=historySession(id,input.title,timestamp,{created_at:timestamp,category:input.category||''});
+   sessions.set(id,session);return json(res,session,201);
   }
-  let categoryMatch=path.match(/^\/api\/v1\/assistant\/categories\/([^/]+)$/);
-  if(categoryMatch&&req.method==='DELETE'){
-   const category=decodeURIComponent(categoryMatch[1]);
-   const values=[...sessions.values()];const skipped=values.filter(session=>active.has(session.id));const updated=values.filter(session=>session.category===category&&!active.has(session.id));
-   for(const session of updated)session.category='';
-   return json(res,{category,updated_count:updated.length,skipped_count:skipped.length,skipped_session_ids:skipped.map(session=>session.id)});
-  }
-  let renameMatch=path.match(/^\/api\/v1\/assistant\/categories\/([^/]+)$/);
-  if(renameMatch&&req.method==='PATCH'){
-   const category=decodeURIComponent(renameMatch[1]);let raw='';for await(const chunk of req)raw+=chunk;const next=JSON.parse(raw).category.trim();
-   const values=[...sessions.values()];const skipped=values.filter(session=>session.category===category&&active.has(session.id));const updated=values.filter(session=>session.category===category&&!active.has(session.id));
-   for(const session of updated)session.category=next;
-   return json(res,{category,new_category:next,updated_count:updated.length,skipped_count:skipped.length,skipped_session_ids:skipped.map(session=>session.id)});
+  if(req.method==='POST'&&path==='/api/v1/assistant/sessions/archive'){
+   let raw='';for await(const chunk of req)raw+=chunk;const input=JSON.parse(raw);
+   const items=input.session_ids.map(id=>{
+    const session=sessions.get(id);
+    session.archived_at=input.archived?(session.archived_at||activityTime()):'';
+    return {id,archived_at:session.archived_at};
+   });
+   return json(res,{items,skipped:[]});
   }
   let match=path.match(/^\/api\/v1\/assistant\/sessions\/([^/]+)$/);
   if(match){const session=sessions.get(match[1]);if(!session)return json(res,{error:'not found'},404);
-   if(req.method==='PATCH'){let raw='';for await(const chunk of req)raw+=chunk;const input=JSON.parse(raw);session.title=input.title??session.title;session.category=input.category??session.category;return json(res,session);}
+   if(req.method==='PATCH'){
+    let raw='';for await(const chunk of req)raw+=chunk;const input=JSON.parse(raw);sessionUpdates.push(input);
+    session.title=input.title??session.title;session.category=input.category??session.category;session.updated_at=activityTime();
+    return json(res,session);
+   }
    if(req.method==='DELETE'){sessions.delete(match[1]);return json(res,{deleted:true});}
   }
   match=path.match(/^\/api\/v1\/assistant\/sessions\/([^/]+)(?:\/(turns|cancel))?$/);
@@ -251,17 +270,42 @@ try{
  const box=assistant.locator('.lm-assistant-composer textarea');
  await expect(box).toBeEnabled();
  await expect(assistant.locator('.lm-inspector')).toHaveCount(0);
+ const history=assistant.locator('.lm-assistant-sidebar');
+ const historyTitles=history.locator('.lm-assistant-session-title');
+ const search=history.getByRole('textbox',{name:'搜索对话'});
+ const recent=['Failed analysis','Approval needed','Running analysis'];
+ await expect(historyTitles).toHaveCount(200);
+ await expect.poll(async()=>(await historyTitles.allTextContents()).slice(0,3)).toEqual(recent);
+ await expect(history.locator('.lm-assistant-history-group')).toHaveCount(0);
+ await expect(history.getByRole('button',{name:/管理分类|设置新对话分类/})).toHaveCount(0);
  await screenshot('desktop-welcome.png');
+ await search.fill('  ANALYSIS  ');
+ await expect(historyTitles).toHaveText(['Failed analysis','Running analysis']);
+ await search.fill('Review');
+ await expect(historyTitles).toHaveCount(0);
+ await search.clear();
+ await history.getByRole('button',{name:'下一页'}).click();
+ await expect(historyTitles).toHaveText(['Older conversation 2','Older conversation 1','Older conversation 0']);
+ await history.getByRole('button',{name:'上一页'}).click();
+ await expect.poll(async()=>(await historyTitles.allTextContents()).slice(0,3)).toEqual(recent);
+ await history.getByRole('button',{name:'多选',exact:true}).click();
+ await history.getByRole('checkbox',{name:'选择 Failed analysis',exact:true}).check();
+ await history.getByRole('checkbox',{name:'选择 Approval needed',exact:true}).check();
+ await history.getByRole('button',{name:'归档 2',exact:true}).click();
+ await expect(historyTitles.first()).toHaveText('Running analysis');
+ await history.getByRole('button',{name:'归档',exact:true}).click();
+ await expect(historyTitles).toHaveText(['Failed analysis','Archived recently','Approval needed','Archived earlier']);
+ await expect(history.locator('.lm-assistant-history-group')).toHaveCount(0);
+ await history.getByRole('button',{name:'多选',exact:true}).click();
+ await history.getByRole('checkbox',{name:'选择 Failed analysis',exact:true}).check();
+ await history.getByRole('checkbox',{name:'选择 Approval needed',exact:true}).check();
+ await history.getByRole('button',{name:'恢复 2',exact:true}).click();
+ await expect(historyTitles).toHaveText(['Archived recently','Archived earlier']);
+ await history.getByRole('button',{name:'对话',exact:true}).click();
+ await expect.poll(async()=>(await historyTitles.allTextContents()).slice(0,3)).toEqual(recent);
+ expect(sessions.get('needs-review').category).toBe('Review');
  await expect(assistant.locator('.lm-assistant-header,.lm-assistant-context')).toHaveCount(0);
  await assistant.getByRole('button',{name:'分析范围与设置'}).click();
- active.set('partial',{});sessions.get('partial').category='Partial';
- const partialRename=await page.evaluate(async()=>{const response=await fetch('/api/v1/assistant/categories/'+encodeURIComponent('Partial'),{method:'PATCH',body:JSON.stringify({category:'PartialRenamed'})});return {status:response.status,...await response.json()};});
- expect(partialRename.status).toBe(200);expect(partialRename.updated_count).toBe(0);expect(partialRename.skipped_count).toBe(1);expect([...sessions.values()].find(session=>session.id==='partial')?.category).toBe('Partial');
- active.delete('partial');sessions.get('partial').category='';
- active.set('partial',{});sessions.get('partial').category='Partial';
- const partialDelete=await page.evaluate(async()=>{const response=await fetch('/api/v1/assistant/categories/'+encodeURIComponent('Partial'),{method:'DELETE'});return {status:response.status,...await response.json()};});
- expect(partialDelete.status).toBe(200);expect(partialDelete.updated_count).toBe(0);expect(partialDelete.skipped_count).toBe(1);expect([...sessions.values()].find(session=>session.id==='partial')?.category).toBe('Partial');
- active.delete('partial');sessions.get('partial').category='';
  await expect(page.locator('.lm-assistant-scope:visible')).toContainText('fixture-model');
  await expect.poll(()=>page.locator('.ant-popover:visible').last().evaluate(element=>getComputedStyle(element).opacity)).toBe('1');
  await screenshot('desktop-scope.png');
@@ -282,6 +326,8 @@ try{
  await box.press('Shift+Enter');await expect(box).toHaveValue('输入法测试\n');expect(turns).toHaveLength(0);
  await box.fill('first');await page.evaluate(()=>{const send=document.querySelector('.lm-assistant-send-button');send.click();send.click();});
  await expect.poll(()=>nextSession).toBe(1);await expect(page).toHaveURL(/view=qa&session=new-1$/);
+ expect(sessionCreates).toEqual([{title:'first'}]);
+ await expect(historyTitles.first()).toHaveText('first');
  await expect(assistant.getByRole('button',{name:'停止当前响应'})).toBeVisible();
  await expect(assistant.getByRole('button',{name:'停止当前响应'})).toHaveCount(1);
  await expect(assistant.locator('.lm-assistant-session').filter({hasText:'first'}).locator('.lm-assistant-session-status.running')).toBeVisible();
@@ -309,6 +355,7 @@ try{
  await box.fill('待保留草稿');
  await assistant.getByRole('button',{name:'上下文与产物'}).click();
  await expect(assistant.locator('.lm-inspector')).toBeVisible();
+ await expect(assistant.locator('.lm-inspector-meta').getByText('分类',{exact:true})).toHaveCount(0);
  await assistant.locator('.lm-inspector-tabs button').filter({hasText:'上下文'}).click();
  await expect(assistant.locator('.lm-inspector-chips')).toContainText('助手页');
  await assistant.locator('.lm-inspector-tabs button').filter({hasText:'产物'}).click();
@@ -321,51 +368,8 @@ try{
  await expect(page).toHaveURL(/session=failed$/);
  await page.goBack();await expect(box).toHaveValue('待保留草稿');
  await page.goForward();await expect(assistant.getByRole('heading',{name:'Failed analysis'})).toBeVisible();
- await assistant.getByRole('button',{name:'编辑对话'}).click();
- const headerCategory=page.getByRole('combobox',{name:'对话分类',exact:true});
- await headerCategory.click();await headerCategory.pressSequentially('客户系统');
- await headerCategory.press('Enter');
- await expect.poll(()=>[...sessions.values()].find(session=>session.title==='Failed analysis')?.category).toBe('客户系统');
- await expect(assistant.locator('.lm-assistant-history-group').filter({hasText:'客户系统'})).toContainText('Failed analysis');
- const managerButton=assistant.getByRole('button',{name:'管理分类'});
- await page.emulateMedia({reducedMotion:'no-preference'});
- await managerButton.click();await expect(page.locator('.ant-modal').filter({hasText:'管理分类'})).toBeVisible();
- await page.waitForTimeout(500);await screenshot('category-manager-rename.png');
- const manager=page.locator('.ant-modal').filter({hasText:'管理分类'});
- await manager.getByRole('button',{name:'删除分类 监控'}).click();
- const confirm=page.locator('.ant-modal').filter({hasText:'该分类当前没有对话'});
- await expect(confirm).toBeVisible();
- await confirm.getByRole('button',{name:'删除分类',exact:true}).click();
- await expect.poll(()=>page.evaluate(()=>localStorage.getItem('lightmoni.assistant.hiddenCategories.fixture-user'))).toBe(JSON.stringify(['monitoring']));
- await manager.getByRole('button',{name:'重命名分类 Agent 与主机'}).click();
- const fixedRename=page.locator('.ant-modal').filter({hasText:'重命名分类'});
- await expect(fixedRename).toBeVisible();
- await fixedRename.getByRole('textbox',{name:'新分类名'}).fill('Host Ops');
- await fixedRename.getByRole('button',{name:'重命名',exact:true}).click();
- await expect.poll(()=>page.evaluate(()=>localStorage.getItem('lightmoni.assistant.hiddenCategories.fixture-user'))).toBe(JSON.stringify(['monitoring','agents-hosts']));
- await expect.poll(()=>page.evaluate(()=>localStorage.getItem('lightmoni.assistant.customCategories.fixture-user'))).toBe(JSON.stringify(['Host Ops']));
- await page.keyboard.press('Escape');await expect(fixedRename).toBeHidden();
- await manager.getByRole('button',{name:'删除分类 Review'}).click();
- const reviewConfirm=page.locator('.ant-modal').filter({hasText:'有 1 个对话将变为未分类'});
- await expect(reviewConfirm).toBeVisible();
- await reviewConfirm.getByRole('button',{name:'删除分类',exact:true}).click();
- await expect.poll(()=>[...sessions.values()].find(session=>session.title==='Approval needed')?.category).toBe('');
- await expect(assistant.locator('.lm-assistant-history-group').filter({hasText:'未分类'})).toContainText('Approval needed');
- await manager.getByRole('button',{name:'关闭'}).click();await expect(manager).toBeHidden();
- await page.emulateMedia({reducedMotion:'reduce'});
- await page.reload();await expect(assistant).toBeVisible();
- await expect(assistant.getByRole('heading',{name:'Failed analysis'})).toBeVisible();
- await assistant.getByRole('button',{name:'设置新对话分类'}).click();
- const suggestionField=page.getByRole('combobox',{name:'新对话分类'});
- await suggestionField.click();await suggestionField.pressSequentially('监控');
- await expect(page.locator('.ant-select-dropdown').last()).toContainText('创建新分类：监控');
- await suggestionField.press('Escape');
+ await expect(historyTitles.first()).toHaveText('first');
  await assistant.getByRole('button',{name:'新对话',exact:true}).click();
- await assistant.getByRole('button',{name:'设置新对话分类'}).click();
- const newCategoryField=page.getByRole('combobox',{name:'新对话分类'});
- await newCategoryField.click({clickCount:3});await newCategoryField.pressSequentially('新客户系统');
- await expect(page.locator('.ant-select-dropdown').last()).toContainText('创建新分类：新客户系统');
- await newCategoryField.press('Enter');
  const tempBox=assistant.locator('.lm-assistant-composer textarea');await tempBox.fill('temporary');
  await assistant.getByRole('button',{name:'发送',exact:true}).click();
  await expect.poll(()=>nextSession).toBe(2);
@@ -375,23 +379,23 @@ try{
  await page.getByRole('button',{name:/^删\s*除$/}).click();
  await expect.poll(()=>nextSession===2 && ![...sessions.values()].some(session=>session.title==='temporary')).toBe(true);
  await expect(assistant.locator('.lm-assistant-session-row').filter({hasText:'temporary'})).toHaveCount(0);
+ await history.getByRole('button',{name:'Approval needed'}).click();
+ await expect(assistant.getByRole('heading',{name:'Approval needed'})).toBeVisible();
+ await expect(assistant.locator('.lm-workbench-head').getByText('Review',{exact:true})).toHaveCount(0);
+ await box.fill('continue saved conversation');
+ await assistant.getByRole('button',{name:'发送',exact:true}).click();
+ await expect(assistant.locator('.lm-assistant-answer').last()).toContainText('Final answer');
+ await expect(historyTitles.first()).toHaveText('Approval needed');
  await assistant.locator('.lm-assistant-session-row').filter({hasText:'Failed analysis'}).getByRole('button',{name:'Failed analysis'}).click();
  await assistant.getByRole('button',{name:'编辑对话'}).click();
  const headerTitle=page.getByRole('textbox',{name:'对话标题',exact:true});
  await expect(headerTitle).toBeVisible();
+ await expect(page.getByRole('combobox',{name:'对话分类',exact:true})).toHaveCount(0);
  await headerTitle.fill('Failed incident');
  await headerTitle.press('Enter');
  await expect.poll(()=>[...sessions.values()].find(session=>session.title==='Failed incident')?.title).toBe('Failed incident');
- const renameManagerButton=assistant.getByRole('button',{name:'管理分类'});
- await renameManagerButton.click();
- const renameManager=page.locator('.ant-modal').filter({hasText:'管理分类'});
- await renameManager.getByRole('button',{name:/重命名分类 客户系统/}).click();
- const renameDialog=page.locator('.ant-modal').filter({hasText:'重命名分类'});
- await expect(renameDialog).toBeVisible();
- await renameDialog.getByRole('textbox',{name:'新分类名'}).fill('客户系统A');
- await renameDialog.getByRole('button',{name:'重命名',exact:true}).click();
- await expect.poll(()=>[...sessions.values()].find(session=>session.title==='Failed incident')?.category).toBe('客户系统A');
- await renameManager.getByRole('button',{name:'关闭'}).click();await expect(renameManager).toBeHidden();
+ expect(sessionUpdates).toEqual([{title:'Failed incident'}]);
+ await expect(historyTitles.first()).toHaveText('Failed incident');
  const png=await page.evaluate(()=>{const canvas=document.createElement('canvas');canvas.width=1;canvas.height=1;canvas.getContext('2d').fillRect(0,0,1,1);return canvas.toDataURL('image/png').split(',')[1]});
  await assistant.locator('.lm-assistant-file-input').setInputFiles([{name:'screen.png',mimeType:'image/png',buffer:Buffer.from(png,'base64')},{name:'report.pdf',mimeType:'application/pdf',buffer:pdf()}]);
  await expect(assistant.locator('.lm-assistant-attachments .lm-assistant-attachment')).toHaveCount(2);
@@ -411,6 +415,10 @@ try{
  await assistant.getByRole('button',{name:'对话历史',exact:true}).click();
  const historyDrawer=page.getByRole('dialog',{name:'对话历史'});
  await expect(historyDrawer.getByRole('searchbox').or(historyDrawer.getByRole('textbox',{name:'搜索对话'}))).toBeVisible();
+ const mobileTitles=historyDrawer.locator('.lm-assistant-session-title');
+ await expect.poll(async()=>(await mobileTitles.allTextContents()).slice(0,3)).toEqual(['Failed incident','Approval needed','first']);
+ await expect(historyDrawer.locator('.lm-assistant-history-group')).toHaveCount(0);
+ await screenshot('mobile-history-dark.png');
  await historyDrawer.getByRole('button',{name:'关闭'}).click();
  await assistant.getByRole('button',{name:'分析范围与设置'}).click();
  const scopeDrawer=page.getByRole('dialog',{name:'分析范围与设置'});
@@ -568,6 +576,14 @@ try{
  await expect(batchCard).toHaveCount(0);
  await expect(platformCard).toHaveCount(0);
  expect(runtimeActions).toHaveLength(3);
+ await page.setViewportSize({width:1440,height:900});
+ await page.goto(origin+'/settings');
+ await page.getByRole('button',{name:'打开 AI 助手'}).click();
+ const compact=page.locator('.lm-assistant.is-compact');
+ await compact.getByRole('button',{name:'对话历史',exact:true}).click();
+ const compactHistory=page.getByRole('dialog',{name:'对话历史'});
+ await expect(compactHistory.locator('.lm-assistant-session-title').first()).toHaveText('Failed incident');
+ await expect(compactHistory.locator('.lm-assistant-history-group')).toHaveCount(0);
  if(errors.length)throw Error(JSON.stringify(errors));
  const result={passed:true,turn_order:turns.map(item=>item.text),cancel_count:cancels.length,composer_width:composer.width,mobile_composer_width:mobileBox.width,mobile_theme:await page.evaluate(()=>document.documentElement.dataset.theme),attachment_kinds:attached.map(item=>item.kind),runtime_actions:runtimeActions.map(item=>item.action),platform_approvals:platformActions.length,artifact_uploads:artifactUploads.length,page_errors:errors};
  await writeFile(resolve(output,'browser.json'),JSON.stringify(result,null,2)+'\n');console.log(JSON.stringify(result));
