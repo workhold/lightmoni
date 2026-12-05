@@ -95,3 +95,5 @@
 .lm-monitor-workspace{animation:lm-ops-enter .18s ease-out}@media(prefers-reduced-motion:reduce){.lm-monitor-workspace{animation:none}}
 
 .lm-shell .lm-host-row-actions{flex-direction:row;align-items:center;gap:6px;flex-wrap:wrap}.lm-shell .lm-host-unavailable{flex-basis:100%}
+
+.lm-catalog-sync{display:grid;gap:8px;margin-bottom:12px}.lm-catalog-sync .lm-ops-note{overflow-wrap:anywhere}

@@ -73,6 +73,7 @@ export interface Config {
   publicDir?: string;
   downloadsDir?: string;
   monitor?: boolean;
+  appstoreOnline?: boolean;
   trustedProxies?: string[];
 }
 const root = resolve(fileURLToPath(new URL("../..", import.meta.url)));
@@ -176,7 +177,9 @@ export async function createApp(cfg: Config) {
     const serviceDeployments = registerServiceDeployments(deps, { jobs: agentJobs, artifacts: releaseArtifacts, executionGrants });
     modules.push(serviceDeployments);
     const reconciliation = registerReconciliation(deps);
-    const platform = registerOperationsPlatform(deps, { jobs: agentJobs, dataDir: cfg.dataDir, reconciliation });
+    const platform = registerOperationsPlatform(deps, {
+      jobs: agentJobs, dataDir: cfg.dataDir, reconciliation, appstore: { online: cfg.appstoreOnline },
+    });
     modules.push(platform);
     const operations = registerOperations(deps, { jobs: agentJobs, credentials: agentCredentials, definitions: [websiteDefinition, certificateDefinition, composeDefinition, backupDefinition], executionGrants });
     const operationSchedules = registerOperationSchedules(deps, operations);

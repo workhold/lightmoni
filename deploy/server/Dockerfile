@@ -37,6 +37,7 @@ RUN sed -i -e "s|^URIs: http://deb[.]debian[.]org/debian$|URIs: ${DEBIAN_MIRROR}
 LABEL org.opencontainers.image.revision=${BUILD_REVISION}
 WORKDIR /opt/lightmoni
 COPY --from=build /work/runtime/ ./runtime/
+COPY --from=build --chmod=644 /work/runtime/appstore/publisher.pem /work/runtime/appstore/catalog.bundle.json ./runtime/appstore/
 COPY --from=build /work/runtime-node-modules/ ./runtime/node_modules/
 COPY --from=build /work/agent-release-downloads/lightmoni-agent_0.1.59_linux_amd64.tar.gz ./runtime/downloads/
 COPY --from=build /work/agent-release-downloads/lightmoni-agent_0.1.59_linux_arm64.tar.gz ./runtime/downloads/
@@ -49,6 +50,7 @@ COPY --from=build /work/ai-runtime/dist/ ./ai-runtime/dist/
 COPY --chmod=755 deploy/server/admin.sh /usr/local/bin/lightmoni-admin
 ENV LIGHTMONI_ADDR=:8080 LIGHTMONI_DATA=/data/state LIGHTMONI_AI_RUNNER=/opt/lightmoni/ai-runtime/dist/runner.js
 USER lightmoni
+RUN node --input-type=module -e 'import { loadBundledCatalog } from "./runtime/dist/ops/appstore.js"; loadBundledCatalog();'
 WORKDIR /data
 EXPOSE 8080
 ENTRYPOINT ["node", "/opt/lightmoni/runtime/dist/server/main.js"]

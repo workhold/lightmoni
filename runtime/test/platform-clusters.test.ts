@@ -13,7 +13,9 @@ import { Router, fail } from "../src/shared/http.js";
 import { registerAgentJobs } from "./helpers/domain-jobs.js";
 import { registerOperationsPlatform } from "../src/ops/index.js";
 import { extendedDefinitions } from "../src/ops/catalog/index.js";
-import { applicationCatalog,catalogInstallation } from "../src/ops/catalog.js";
+import { catalogInstallation } from "../src/ops/catalog.js";
+import { createAppStore, type AppStoreOptions } from "../src/ops/appstore.js";
+import { appstoreFixture } from "./helpers/appstore-catalog.js";
 import type { Dependencies } from "../src/shared/types.js";
 import { registryCacheFor, registryTemplateSpec } from "../src/ops/registry-runtime.js";
 import { createPrivateRegistryController } from "../src/ops/private-registry.js";
@@ -71,7 +73,7 @@ test('operation history keeps its scope, limit and insertion order for equal tim
   assert.deepEqual(latest[0].result, { count: 103, password: '[redacted]' });
 });
 
-async function fixture(t: any, fetcher?: typeof fetch, reconciliationEnabled=false) {
+async function fixture(t: any, fetcher?: typeof fetch, reconciliationEnabled=false, appstore?: AppStoreOptions) {
   const db = new DB(":memory:");
   db.exec(
     `CREATE TABLE users(id TEXT PRIMARY KEY,role TEXT,active INTEGER);INSERT INTO users VALUES('admin','admin',1),('member','member',1);CREATE TABLE agents(id TEXT PRIMARY KEY,host_id TEXT,hostname TEXT,version TEXT,platform TEXT,arch TEXT,last_seen TEXT,group_id TEXT,heartbeat TEXT);INSERT INTO agents VALUES('a','ha','A','1','linux','amd64','2026-10-29T02:00:00.000Z','default','{}'),('b','hb','B','1','linux','amd64','2026-10-29T02:00:00.000Z','default','{}');CREATE TABLE managed_machines(id TEXT PRIMARY KEY,name TEXT,address TEXT,agent_id TEXT);INSERT INTO managed_machines(id,name,address,agent_id) VALUES('ma','Machine A','10.0.0.1','a'),('mb','Machine B','10.0.0.2','b');`,
@@ -108,6 +110,7 @@ async function fixture(t: any, fetcher?: typeof fetch, reconciliationEnabled=fal
       dataDir: "/tmp/cluster-tests",
       fetch: fetcher,
       intervalMs: 1000000,
+      appstore,
       ...(reconciliationEnabled?{reconciliation}:{}),
     }),
     store = platform.store;
@@ -804,7 +807,7 @@ test("unknown execution keeps port ownership and never creates a duplicate manag
 test("catalog installs multiple ordinary MySQL applications with healthcheck and redacts secrets", async (t) => {
   const f = await fixture(t),
     c = f.createCluster();
-  assert.equal((await f.req("/catalog")).body.templates.length, 35);
+  assert.equal((await f.req("/catalog")).body.templates.length, 36);
   for (let n = 0; n < 2; n++) {
     const r = await f.req("/catalog/mysql/install", "POST", {
       deployments: [{ cluster_id: c.id, machine_ids: ["ma"] }],
@@ -1470,7 +1473,7 @@ test('public-only host installs a local registry without IP gates and never send
 
 test('all approved catalog applications save through HTTP, isolate identity and redact secrets', async t => {
  const f=await fixture(t),c=f.createCluster(['ma']);
- const list=await f.req('/catalog');assert.equal(list.body.templates.length,35);
+ const list=await f.req('/catalog');assert.equal(list.body.templates.length,36);
  for(const {template} of extendedDefinitions){
   const parameters=Object.fromEntries(template.parameters.filter(p=>p.required||p.default!==undefined).map(p=>[p.key,p.default??p.example??(p.type==='password'?'qa_secret_2026_long':p.format==='url'?'http://app.example.test':p.format==='ip'?'192.0.2.10':p.format==='host'?'broker.example.test':'app')]));
   const result=await f.req('/catalog/'+template.id+'/install','POST',{parameters,deployments:[{cluster_id:c.id,machine_ids:['ma'],cpu:.25,memory_mb:128}],confirmed:false});
@@ -1775,27 +1778,145 @@ test('quick installation publishes the retained website, verifies CNAME and retr
  assert.equal(f.store.get(appID).spec.deployments[0].cluster_id,cluster.id);
 });
 
-test('application upgrades preview latest store images, preserve durable configuration, reject stale reviews and submit refresh jobs',async t=>{
- const f=await fixture(t),c=f.createCluster(),template=applicationCatalog.find(t=>t.id==='redis')!,previous=structuredClone(template);
- t.after(()=>Object.assign(template,previous));
- const recipe=catalogInstallation('redis',{name:'Upgrade Redis',service_name:'upgrade-redis',parameters:{password:'private-fixture-password'},deployments:[{cluster_id:c.id,machine_ids:['ma'],replicas:1,cpu:0.25,memory_mb:128}]});
- const app=f.store.create('application',recipe.name,recipe.spec,'admin'),before=structuredClone(app.spec),path='/resources/'+app.id+'/upgrade';
- template.version='next-store-release';template.versions=['next-store-release'];template.spec.image='redis:fixture-new';
- const preview=await f.req(path);assert.equal(preview.status,200);assert.equal(preview.body.available,true);assert.equal(preview.body.current_version,previous.version);assert.equal(preview.body.target_images.app,'redis:fixture-new');
- assert(!JSON.stringify(preview.body).includes('private-fixture-password'));
- assert.equal((await f.req(path,'POST',{revision:1,confirmed:true,target_version:template.version,target_fingerprint:preview.body.target_fingerprint},'member')).status,403);
- assert.equal((await f.req(path,'POST',{revision:1,target_version:template.version,target_fingerprint:preview.body.target_fingerprint})).status,400);
- assert.equal((await f.req(path,'POST',{revision:1,confirmed:true,target_version:'stale'})).status,409);
- template.spec.image='redis:changed-with-same-version';assert.equal((await f.req(path,'POST',{revision:1,confirmed:true,target_version:template.version,target_fingerprint:preview.body.target_fingerprint})).body.error,'application_template_changed');template.spec.image='redis:fixture-new';
- f.db.run("UPDATE agents SET heartbeat=? WHERE id='a'",JSON.stringify({operations_capabilities:['operations.platform.image-refresh.v1']}));
- const result=await f.req(path,'POST',{revision:1,confirmed:true,target_version:template.version,target_fingerprint:preview.body.target_fingerprint});assert.equal(result.status,202,JSON.stringify(result.body));
- const saved=f.store.get(app.id);assert.equal(saved.revision,2);assert.equal(saved.spec.image,'redis:fixture-new');assert.equal(saved.spec.source.template_version,template.version);assert.equal(saved.spec.image_pull_policy,'always');
- for(const key of ['environment','ports','mounts','deployments','service_name','command'])assert.deepEqual(saved.spec[key],before[key]);
- assert.equal(result.body.resource.spec.environment.REDIS_PASSWORD,'[redacted]');assert.equal(result.body.runs.length,1,JSON.stringify(result.body));
- const job=f.jobs.get(result.body.runs[0].job_id),payload=f.platform.resolvePayload(job);assert.equal(payload.resource.config.refresh_images,true);assert.equal(payload.resource.config.force_recreate,true);assert(job.capabilities.includes('operations.platform.image-refresh.v1'));
- assert.equal((await f.req(path,'POST',{revision:1,confirmed:true,target_version:template.version,target_fingerprint:preview.body.target_fingerprint})).status,409);
- assert.equal((await f.req(path,'POST',{revision:2,confirmed:true,target_version:template.version,target_fingerprint:preview.body.target_fingerprint})).body.error,'platform_resource_busy');
- assert.equal((await f.req(path)).body.available,false);
+test('catalog releases update the same center, retain the last signed directory, and require administrator confirmation to upgrade', async t => {
+  const signer = appstoreFixture();
+  let notifications = 0;
+  let response: unknown;
+  const f = await fixture(t, undefined, false, {
+    online: true,
+    bundle: signer.bundle,
+    fetch: async () => {
+      notifications++;
+      await new Promise<void>(resolve => setImmediate(resolve));
+      if (!response) throw new Error("offline");
+      return Response.json(response);
+    },
+  });
+  const cluster = f.createCluster();
+  const initial = await f.req('/catalog');
+  assert.equal(initial.body.sync.source, 'bundled');
+  assert.equal(initial.body.templates.length, 36);
+  const created = await f.req('/catalog/uptime-kuma/install', 'POST', {
+    name: 'Kuma', version: '2.5.12', parameters: {},
+    deployments: [{cluster_id: cluster.id, machine_ids: ['ma'], cpu: 0.5, memory_mb: 512}],
+  });
+  assert.equal(created.status, 201, JSON.stringify(created.body));
+  const installed = f.store.get(created.body.resource.id);
+  const upgradePath = '/resources/' + installed.id + '/upgrade';
+  const pending = await f.req(upgradePath);
+  assert.equal(pending.body.current_version, '2.5.12');
+  assert.equal(pending.body.target_version, '2.5.13');
+  assert.equal(pending.body.available, true);
+
+  const manifest = structuredClone(signer.manifest);
+  manifest.revision++;
+  const app = structuredClone(manifest.apps.find(app => app.id === 'uptime-kuma')!);
+  app.id = 'kuma-fixture';
+  app.recipe!.name = 'Offline QA Monitor';
+  manifest.apps.push(app);
+  assert.equal((await f.req('/catalog/import', 'POST', signer.envelope(manifest), 'member')).status, 403);
+  assert.equal((await f.req('/catalog/refresh', 'POST', undefined, 'member')).status, 403);
+  assert.equal((await f.req('/catalog/refresh', 'POST')).body.sync.error, 'catalog_download_failed');
+
+  const firstOnline = signer.envelope(manifest);
+  response = firstOnline;
+  await f.req('/catalog/refresh', 'POST');
+  assert.equal(notifications, 2);
+  const online = await f.req('/catalog');
+  assert.equal(online.body.sync.source, 'online');
+  assert.equal(online.body.sync.revision, manifest.revision);
+  const preview = await f.req('/catalog/kuma-fixture/preview', 'POST', { parameters: {}, version: '2.5.12' });
+  assert.equal(preview.status, 200, JSON.stringify(preview.body));
+  assert.match(preview.body.yaml, /kuma-data/);
+  assert.match(preview.body.yaml, /8e4b6bef/);
+  assert.equal(f.store.get(installed.id).revision, installed.revision);
+
+  const offline = structuredClone(manifest);
+  offline.revision++;
+  const wrong = signer.envelope(offline);
+  wrong.signature = appstoreFixture().envelope(offline).signature;
+  assert.equal((await f.req('/catalog/import', 'POST', wrong)).body.error, 'invalid_catalog_signature');
+  const conflict = structuredClone(manifest);
+  conflict.apps.pop();
+  assert.equal((await f.req('/catalog/import', 'POST', signer.envelope(conflict))).body.error, 'catalog_revision_conflict');
+  assert.equal((await f.req('/catalog/import', 'POST', signer.envelope(signer.manifest))).body.error, 'catalog_revision_older');
+  const rewritten = structuredClone(offline);
+  rewritten.apps.find(app => app.id === 'kuma-fixture')!.releases[0].images.app =
+    rewritten.apps.find(app => app.id === 'kuma-fixture')!.releases[1].images.app;
+  assert.equal((await f.req('/catalog/import', 'POST', signer.envelope(rewritten))).body.error, 'catalog_history_changed');
+
+  assert.equal((await f.req('/catalog/import', 'POST', signer.envelope(offline))).body.sync.source, 'imported');
+  const restarted = createAppStore(f.deps, { bundle: signer.bundle });
+  assert.equal(restarted.status().revision, offline.revision);
+  assert.equal(restarted.status().source, 'imported');
+  assert(restarted.catalog().entry('kuma-fixture'));
+  assert.equal((await restarted.refresh()).online_enabled, false);
+  await restarted.close();
+  let concurrentReads = 0;
+  const scheduled = createAppStore(f.deps, { bundle: signer.bundle, online: true, fetch: async () => {
+    concurrentReads++;
+    return Response.json(signer.envelope(offline));
+  }});
+  scheduled.start();
+  await Promise.all([scheduled.refresh(), scheduled.refresh()]);
+  assert.equal(concurrentReads, 1, 'startup and manual checks share the in-flight request');
+  await scheduled.close();
+  const listed = (await f.req('/overview')).body;
+  assert.equal(listed.catalog_sync.revision, offline.revision);
+  assert.equal(listed.resources.find((app: any) => app.id === installed.id).upgrade.target_version, '2.5.13');
+  assert.equal(f.store.actions(installed.id).length, 0);
+});
+
+test('application upgrades preview published store images, reject stale reviews and retain configuration', async t => {
+  const signer = appstoreFixture();
+  const f = await fixture(t, undefined, false, { bundle: signer.bundle });
+  const cluster = f.createCluster();
+  const recipe = catalogInstallation('redis', {
+    name: 'Upgrade Redis', service_name: 'upgrade-redis', parameters: {password:'private-fixture-password'},
+    deployments: [{cluster_id:cluster.id,machine_ids:['ma'],replicas:1,cpu:0.25,memory_mb:128}],
+  });
+  const app = f.store.create('application', recipe.name, recipe.spec, 'admin');
+  const before = structuredClone(app.spec);
+  const path = '/resources/' + app.id + '/upgrade';
+  const manifest = structuredClone(signer.manifest);
+  const redis = manifest.apps.find(entry => entry.id === 'redis')!;
+  const initialRelease = redis.releases[0];
+  manifest.revision++;
+  redis.releases.push({ version: 'fixture-v2', images: { app: 'redis:fixture-v2' }, upgrade_from: [initialRelease.version] });
+  assert.equal((await f.req('/catalog/import', 'POST', signer.envelope(manifest))).status, 200);
+  const preview = (await f.req(path)).body;
+  assert.equal(preview.available, true);
+  assert.equal(preview.current_version, initialRelease.version);
+  assert.equal(preview.target_images.app, 'redis:fixture-v2');
+  assert(!JSON.stringify(preview).includes('private-fixture-password'));
+  const params = {revision: 1, confirmed: true, target_version: preview.target_version, target_fingerprint: preview.target_fingerprint};
+  assert.equal((await f.req(path, 'POST', params, 'member')).status, 403);
+  assert.equal((await f.req(path, 'POST', {...params, confirmed: false})).status, 400);
+
+  manifest.revision++;
+  redis.releases.push({ version: 'fixture-v3', images: { app: 'redis:fixture-v3' }, upgrade_from: [initialRelease.version] });
+  assert.equal((await f.req('/catalog/import', 'POST', signer.envelope(manifest))).status, 200);
+  assert.equal((await f.req(path, 'POST', params)).body.error, 'application_template_changed');
+  const latest = (await f.req(path)).body;
+  const reviewed = {...params, target_version: latest.target_version, target_fingerprint: latest.target_fingerprint};
+  f.db.run("UPDATE agents SET heartbeat=? WHERE id='a'",JSON.stringify({operations_capabilities:['operations.platform.image-refresh.v1']}));
+  const result = await f.req(path, 'POST', reviewed);
+  assert.equal(result.status, 202, JSON.stringify(result.body));
+  const saved = f.store.get(app.id);
+  assert.equal(saved.revision, 2);
+  assert.equal(saved.spec.image, 'redis:fixture-v3');
+  assert.equal(saved.spec.source.template_version, 'fixture-v3');
+  assert.equal(saved.spec.image_pull_policy, 'always');
+  for (const key of ['environment','ports','mounts','deployments','service_name','command']) assert.deepEqual(saved.spec[key], before[key]);
+  assert.equal(result.body.resource.spec.environment.REDIS_PASSWORD, '[redacted]');
+  assert.equal(result.body.runs.length, 1, JSON.stringify(result.body));
+  const job = f.jobs.get(result.body.runs[0].job_id), payload = f.platform.resolvePayload(job);
+  assert.equal(payload.resource.config.refresh_images, true);
+  assert.equal(payload.resource.config.force_recreate, true);
+  assert(job.capabilities.includes('operations.platform.image-refresh.v1'));
+  assert.equal((await f.req(path, 'POST', reviewed)).status, 409);
+  assert.equal((await f.req(path, 'POST', {...reviewed, revision: 2})).body.error, 'platform_resource_busy');
+  assert.equal((await f.req(path)).body.available, false);
 });
 
 test('custom upgrades update each declared service, allow same tags and reject missing, injected, topology or foreign fields',async t=>{
@@ -1806,9 +1927,9 @@ test('custom upgrades update each declared service, allow same tags and reject m
  const result=await f.req(path,'POST',{revision:1,confirmed:true,images:{web:'example/web:new',worker:'example/worker:old'}});assert.equal(result.status,202,JSON.stringify(result.body));
  const saved=f.store.get(app.id);assert.equal(saved.spec.compose.services.web.image,'example/web:new');assert.equal(saved.spec.compose.services.worker.image,'example/worker:old');assert.equal(saved.spec.compose.services.web.environment.PASSWORD,'keep-secret');assert.deepEqual(saved.spec.deployments,app.spec.deployments);
  const single=f.app(c,{service_name:'same-tag'});const response=await f.req('/resources/'+single.id+'/upgrade','POST',{revision:1,confirmed:true,images:{app:'example:1'}});assert.equal(response.status,202);assert.equal(f.store.get(single.id).revision,2);
- const template=applicationCatalog.find(t=>t.id==='redis')!,previous=structuredClone(template);t.after(()=>Object.assign(template,previous));
- const installed=f.app(c,{service_name:'store-upgrade-blocked',source:{type:'store',template_id:'redis',template_version:template.version}});template.spec.mode='compose';template.spec.compose={services:{redis:{image:'redis:new'},sidecar:{image:'alpine:3'}}};
- const blocked=await f.req('/resources/'+installed.id+'/upgrade');assert.equal(blocked.body.blocked_reason,'upgrade_service_topology_changed');assert.equal((await f.req('/resources/'+installed.id+'/upgrade','POST',{revision:1,confirmed:true,target_version:template.version})).status,409);assert.equal(f.store.get(installed.id).revision,1);
+ const version=catalogInstallation('redis',{parameters:{password:'qa-hidden'}}).spec.source.template_version;
+ const installed=f.app(c,{service_name:'store-upgrade-blocked',source:{type:'store',template_id:'redis',template_version:version},mode:'compose',compose:{services:{redis:{image:'redis:old'},sidecar:{image:'alpine:3'}}}});
+ const blocked=await f.req('/resources/'+installed.id+'/upgrade');assert.equal(blocked.body.blocked_reason,'upgrade_service_topology_changed');assert.equal((await f.req('/resources/'+installed.id+'/upgrade','POST',{revision:1,confirmed:true,target_version:version})).status,409);assert.equal(f.store.get(installed.id).revision,1);
 });
 
 test('container targets are bound to current application, machine and full container identity and reject stale or retired instances',async t=>{

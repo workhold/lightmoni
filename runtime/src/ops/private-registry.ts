@@ -18,13 +18,14 @@ import {
   registeredRegistryEndpoint,
 } from "./registry-runtime.js";
 import { automaticRegistryAddress, registryCacheScope } from "./registry-runtime.js";
-import { catalogInstallation } from "./catalog.js";
+import { builtinCatalog, catalogInstallation } from "./catalog.js";
 import {hostPortOverrides} from './application-ports.js';
 type Row = Record<string, any>;
 /** Only this host controller can register the system's image source. Business registries remain ordinary apps. */
 export function createPrivateRegistryController(
   store: OperationsPlatformStore,
   workloads: DomainController,
+  currentCatalog = () => builtinCatalog,
 ) {
   const db = store.deps.db;
   indexRegistryBrowse(store);
@@ -270,7 +271,7 @@ export function createPrivateRegistryController(
         name: "网站网关",
         deployments: [gd],
         deployment_mode: "manual",
-      });
+      }, false, currentCatalog());
       gateway = gateway
         ? store.updateSystemApplication(
             gateway.id,

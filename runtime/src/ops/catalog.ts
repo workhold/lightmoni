@@ -1,7 +1,8 @@
 import { fail } from "../shared/http.js";
 import {registryTemplateSpec} from './registry-runtime.js';
-import {extendedCatalog,extendedInstallation} from './catalog/index.js';
-import type {CatalogTemplate} from './catalog/types.js';
+import { buildCatalogDefinition, extendedCatalog, extendedInstallation } from "./catalog/index.js";
+import { compose, define, port, volume, type CatalogDefinition, type CatalogTemplate } from "./catalog/types.js";
+import type { CatalogApp, CatalogRelease } from "./appstore-package.js";
 import { hostPortOverrides } from './application-ports.js';
 import {catalogLinks} from './catalog/links.js';
 
@@ -132,19 +133,104 @@ export const applicationCatalog: CatalogTemplate[] = [
   ...extendedCatalog,
 ];
 for(const template of applicationCatalog){const links=catalogLinks[template.id];if(links){template.documentation=links.documentation??template.homepage;template.homepage=links.homepage;template.repository=links.repository;}}
-export function catalogTemplate(id: string) {
-  const template = applicationCatalog.find((t) => t.id === id);
-  if (!template) fail(404, "application_template_not_found");
-  return template;
+export interface CatalogEntry {
+  template: CatalogTemplate;
+  definition?: CatalogDefinition;
+  releases?: readonly CatalogRelease[];
+  builtinVersion?: string;
 }
-export function catalogInstallation(id: string, input: Input, preview = false) {
-  const template = catalogTemplate(id),
-    p = input.parameters ?? {};
+export interface CatalogView {
+  templates: CatalogTemplate[];
+  entry: (id: string) => CatalogEntry | undefined;
+}
+
+export function applicationImages(spec: Input): Record<string, string> {
+  return spec.mode === "container" ? { app: spec.image } : Object.fromEntries(
+    Object.entries<Input>(spec.compose?.services ?? {}).map(([name, service]) => [name, service.image]),
+  );
+}
+
+export function setApplicationImages(spec: Input, images: Record<string, string>) {
+  if (spec.mode === "container") spec.image = images.app;
+  else for (const [name, image] of Object.entries(images)) spec.compose.services[name].image = image;
+}
+
+function catalogView(entries: Map<string, CatalogEntry>): CatalogView {
+  return { templates: Array.from(entries.values(), (entry) => entry.template), entry: (id) => entries.get(id) };
+}
+const builtinEntries = new Map(applicationCatalog.map((template) => [template.id, { template, builtinVersion: template.version }]));
+export const builtinCatalog = catalogView(builtinEntries);
+
+export function createCatalogView(apps: CatalogApp[]) {
+  const entries = new Map<string, CatalogEntry>(builtinEntries);
+  for (const app of apps) {
+    const builtin = builtinEntries.get(app.id);
+    const latest = app.releases[app.releases.length - 1];
+    const versions = app.releases.map((entry) => entry.version).reverse();
+    if (builtin) {
+      const spec = structuredClone(builtin.template.spec);
+      const names = Object.keys(applicationImages(spec));
+      if (app.recipe || names.length !== Object.keys(latest.images).length ||
+          !names.every((name) => Object.hasOwn(latest.images, name)))
+        fail(400, "incompatible_catalog_template");
+      // A newer platform build may bring its own newer builtin. Prefer it
+      // until the independent catalog explicitly carries that baseline.
+      if (!versions.includes(builtin.template.version)) continue;
+      const builtinRelease = app.releases.find((entry) => entry.version === builtin.template.version)!;
+      const builtinImages = applicationImages(spec);
+      if (names.some((name) => builtinImages[name] !== builtinRelease.images[name]))
+        fail(400, "incompatible_catalog_template");
+      setApplicationImages(spec, latest.images);
+      entries.set(app.id, {
+        ...builtin,
+        template: { ...builtin.template, version: latest.version, versions, spec },
+        releases: app.releases,
+      });
+    } else if (app.recipe) {
+      const { services, ports, parameters = [], ...metadata } = app.recipe;
+      const definition = define({
+        ...metadata,
+        id: app.id,
+        version: latest.version,
+        versions,
+        parameters,
+        deployment_modes: Object.values(services).some((service) => service.volumes?.length)
+          ? ["manual"] : ["manual", "managed"],
+      }, (values) => compose(
+        Object.fromEntries(Object.entries(services).map(([name, service]) => [name, {
+          image: latest.images[name],
+          environment: Object.fromEntries(Object.entries(service.environment ?? {}).map(([key, value]) =>
+            [key, typeof value === "string" ? value : String(values[value.parameter] ?? "")])),
+          volumes: service.volumes?.map(({name, target}) => volume(name, target)),
+        }])),
+        ports.map((mapping) => port(mapping.name, mapping.container_port, mapping.service, mapping.app_protocol, mapping.protocol)),
+      ));
+      entries.set(app.id, { template: definition.template, definition, releases: app.releases });
+    }
+  }
+  return catalogView(entries);
+}
+
+export function catalogTemplate(id: string, catalog = builtinCatalog) {
+  const entry = catalog.entry(id);
+  if (!entry) fail(404, "application_template_not_found");
+  return entry.template;
+}
+
+export function catalogInstallation(id: string, input: Input, preview = false, catalog = builtinCatalog) {
+  const template = catalogTemplate(id, catalog);
+  const entry = catalog.entry(id)!;
+  const p = input.parameters ?? {};
   if (!p || typeof p !== "object" || Array.isArray(p))
     fail(400, "invalid_catalog_parameters");
   if (Object.keys(p).some(key => !template.parameters.some(parameter => parameter.key === key)))
     fail(400, "invalid_catalog_parameter");
-  const extended = extendedInstallation(id,input,preview);
+  const version = input.version ?? template.version;
+  if (!template.versions.includes(version))
+    fail(400, "unsupported_template_version");
+  const extended = entry.definition
+    ? buildCatalogDefinition(entry.definition, input, preview)
+    : extendedInstallation(id, input, preview);
   for (const parameter of extended ? [] : template.parameters)
     if (
       parameter.required &&
@@ -153,10 +239,9 @@ export function catalogInstallation(id: string, input: Input, preview = false) {
         p[parameter.key].length > 4096)
     )
       fail(400, "catalog_parameter_required");
-  const version = input.version ?? template.version;
-  if (!template.versions.includes(version))
-    fail(400, "unsupported_template_version");
   const spec: Input = extended ?? structuredClone(template.spec);
+  const released = entry.releases?.find((release) => release.version === version);
+  if (released) setApplicationImages(spec, released.images);
   if (id === "mysql") {
     const database = p.database ?? "app",
       user = p.user ?? "lightmoni";
@@ -212,7 +297,7 @@ export function catalogInstallation(id: string, input: Input, preview = false) {
   };
 }
 
-export const applicationCategories = [
+const categories = [
   {id:'database',name:'数据库',name_en:'Databases'},
   {id:'middleware',name:'中间件',name_en:'Middleware'},
   {id:'devops',name:'DevOps',name_en:'DevOps'},
@@ -221,4 +306,12 @@ export const applicationCategories = [
   {id:'web',name:'网站与网关',name_en:'Web & gateways'},
   {id:'search',name:'搜索服务',name_en:'Search services'},
   {id:'storage',name:'云存储',name_en:'Cloud storage'},
-].map(c=>({...c,count:applicationCatalog.filter(t=>t.category===c.id).length}));
+];
+
+export function catalogCategories(templates: CatalogTemplate[]) {
+  return categories.map((category) => ({
+    ...category,
+    count: templates.filter((template) => template.category === category.id).length,
+  }));
+}
+export const applicationCategories = catalogCategories(applicationCatalog);

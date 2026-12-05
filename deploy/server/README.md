@@ -67,3 +67,11 @@ docker compose exec -T lightmoni lightmoni-admin reset-password --name admin --p
 本地源码先 `npm --prefix runtime run build`，再执行 `LIGHTMONI_DATA=/path/to/state npm run admin -- init --name admin` 或 `reset-password`。务必指向与中心相同的数据目录（默认 `.lightmoni`，容器 `/data/state`），不要为恢复密码重新生成主密钥。
 
 管理员命令是受本机/容器执行权限保护的直接 SQLite 运维入口；架构影响、仓库/Doca 同步与验收见 [SDD 023](../../specs/023-registry-admin-cli/spec.md)。
+
+## 应用商店离线目录
+
+中心镜像自带签名目录，启动即可使用。中心在后台检查 [LightMoni 应用商店发行](https://github.com/workhold/lightmoni-appstore/releases)，检查失败时继续展示最近成功的目录。管理员可以在应用商店立即检查或导入同一发行中的 `catalog.bundle.json`。
+
+在隔离网络部署时，可在 `.env` 设置 `LIGHTMONI_APPSTORE_ONLINE=0`。在可联网设备下载签名目录包，转移文件后通过「导入离线目录」更新。容器镜像由目标节点的本地缓存或可访问镜像仓库单独提供。
+
+维护中心成品时，用指定修订的官方发行包更新 `runtime/appstore/catalog.bundle.json`。Docker 构建会验证签名、目录结构和内置配方兼容性。

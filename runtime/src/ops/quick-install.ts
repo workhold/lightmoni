@@ -1,5 +1,5 @@
 import {fail,HTTPError} from '../shared/http.js';
-import {catalogInstallation,catalogTemplate} from './catalog.js';
+import {builtinCatalog,catalogInstallation,catalogTemplate,type CatalogView} from './catalog.js';
 import {normalizeDomain} from './cloud.js';
 import {systemApplicationID} from './system-applications.js';
 import {certificateMetadata} from '../operations/certificates.js';
@@ -8,11 +8,11 @@ type Row=Record<string,any>;
 const code=(e:unknown)=>e instanceof HTTPError?e.message.split(':')[0]:'quick_install_failed';
 
 /** Domain-specific orchestration: durable resource references, existing controllers own effects. */
-export function createQuickInstall(store:PlatformStore,workloads:DomainController) {
+export function createQuickInstall(store:PlatformStore,workloads:DomainController,currentCatalog=()=>builtinCatalog) {
  const {db}=store.deps,at=()=>store.deps.now().toISOString();
  const patch=(id:string,next:Row)=>store.patchStatus(id,{quick_install:{...store.get(id).status.quick_install,...next,updated_at:at()}});
- function automaticPlacement(templateID:string,domain?:string) {
-  const template=catalogTemplate(templateID),cpu=template.resources?.cpu??(templateID==='mysql'?1:.25),memory=template.resources?.memory_mb??(templateID==='mysql'?512:128);
+ function automaticPlacement(templateID:string,catalog:CatalogView,domain?:string) {
+  const template=catalogTemplate(templateID,catalog),cpu=template.resources?.cpu??(templateID==='mysql'?1:.25),memory=template.resources?.memory_mb??(templateID==='mysql'?512:128);
   const factor=Math.max(1,Object.keys(template.spec?.compose?.services??{}).length);
   const candidates:Row[]=[];
   for(const cluster of store.list('cluster'))for(const key of cluster.spec.machine_ids??[]) {
@@ -35,7 +35,7 @@ export function createQuickInstall(store:PlatformStore,workloads:DomainControlle
   const {freeMemory,...placement}=candidates[0];return placement;
  }
  async function install(templateID:string,input:Row,actor:string) {
-  const b={...input};
+  const b={...input},catalog=currentCatalog();
   if(b.deployments!==undefined&&!Array.isArray(b.deployments))fail(400,'invalid_catalog_parameters');
   if(b.request_id!==undefined&&(typeof b.request_id!=='string'||! /^[A-Za-z0-9_-]{8,128}$/.test(b.request_id)))fail(400,'invalid_install_request_id');
   if(b.domain!==undefined&&typeof b.domain!=='string')fail(400,'invalid_domain');
@@ -44,8 +44,8 @@ export function createQuickInstall(store:PlatformStore,workloads:DomainControlle
   if(prior){if(prior.spec.source.template_id!==templateID||prior.status.quick_install?.domain!==domain)fail(409,'install_request_conflict');return{resource:store.public(prior),reused:true}}
   if(!b.deployment_mode)b.deployment_mode='manual';
   // Validate recipe inputs before capacity lookup, including installations on an empty center.
-  let installation=catalogInstallation(templateID,b);
-  if(!b.deployments?.length){b.deployments=[automaticPlacement(templateID,domain)];installation=catalogInstallation(templateID,b);}
+  let installation=catalogInstallation(templateID,b,false,catalog);
+  if(!b.deployments?.length){b.deployments=[automaticPlacement(templateID,catalog,domain)];installation=catalogInstallation(templateID,b,false,catalog);}
   let zone:PlatformResource|undefined,certificate:PlatformResource|undefined,account:PlatformResource|undefined;
   const http=(installation.spec as Row).ports?.find((p:Row)=>p.protocol==='tcp'&&['http','https'].includes(p.app_protocol));
   if(domain) {
@@ -69,7 +69,7 @@ export function createQuickInstall(store:PlatformStore,workloads:DomainControlle
     const gatewayID=systemApplicationID(store,'openresty');gateway=gatewayID?store.get(gatewayID,'application'):undefined;
     const additions=b.deployments.filter((d:Row)=>!gateway?.spec.deployments.some((v:Row)=>v.cluster_id===d.cluster_id)).map((d:Row)=>({...d,cpu:.25,memory_mb:128,gateway_dns_zone_id:zone!.id}));
     const managedEntries=gateway?.spec.deployments.map((d:Row)=>b.deployments.some((v:Row)=>v.cluster_id===d.cluster_id)&&!d.gateway_dns_zone_id?{...d,gateway_domain:undefined,gateway_dns_zone_id:zone!.id,gateway_domain_generated:true}:d);
-    if(!gateway) {const entry=catalogInstallation('openresty',{deployments:additions,deployment_mode:'manual'});gateway=store.create('application',entry.name,entry.spec,actor)}
+    if(!gateway) {const entry=catalogInstallation('openresty',{deployments:additions,deployment_mode:'manual'},false,catalog);gateway=store.create('application',entry.name,entry.spec,actor)}
     else if(additions.length||managedEntries!.some((d:Row,index:number)=>d!==gateway!.spec.deployments[index]))gateway=store.updateSystemApplication(gateway.id,gateway.revision,gateway.name,{...gateway.spec,deployments:[...managedEntries!,...additions]},actor);
     if(!certificate)certificate=store.create('certificate',domain+' TLS',{source:'acme',domains:[domain],auto_renew:true,acme_account_id:account!.id,dns_zone_ids:[zone!.id]},actor);
    }

@@ -11,7 +11,9 @@ import {registerImageSources} from './image-sources.js';
 import {createPrivateRegistryController} from './private-registry.js';
 import { CloudError, zoneFor } from "./cloud.js";
 import { registerObservability } from "./observability.js";
-import { applicationCatalog, applicationCategories, catalogInstallation } from "./catalog.js";
+import { catalogCategories } from "./catalog.js";
+import { createAppStore, type AppStoreOptions } from "./appstore.js";
+import { bundleLimit } from "./appstore-package.js";
 import { catalogPreview } from './catalog-preview.js';
 import { HTTPError, fail } from "../shared/http.js";
 import { OperationRejectedError } from "../operations/errors.js";
@@ -31,16 +33,19 @@ export function registerOperationsPlatform(
     dataDir: string;
     fetch?: typeof fetch;
     intervalMs?: number;
+    appstore?: AppStoreOptions;
     certificate?: Pick<CertificateControllerOptions, "acmeClientFactory" | "resolveChallenge">;
   },
 ) {
   const store = new OperationsPlatformStore(deps, options.jobs, options.reconciliation);
+  const appstore = createAppStore(deps, options.appstore);
   const domainOptions = {
     store,
     deps,
     reconciliation: options.reconciliation,
     dataDir: options.dataDir,
     fetch: options.fetch,
+    catalog: appstore.catalog,
   };
   const certificates = createCertificateController({...domainOptions, ...options.certificate});
   const workloads = createWorkloadController({...domainOptions,ensureCertificateMaterial:async(certificateID,actor)=>{
@@ -48,7 +53,7 @@ export function registerOperationsPlatform(
     if(result.state!=='succeeded')fail(409,'website_certificate_issuance_failed');
   }});
   const websiteDeletions=createWebsiteDeletions(store,workloads);
-  const quickInstall=createQuickInstall(store,workloads);
+  const quickInstall=createQuickInstall(store,workloads,appstore.catalog);
   const domains: DomainController[] = [certificates, workloads,quickInstall,{actions:()=>[],perform:async()=>fail(400,'unsupported_website_cleanup_action'),tick:websiteDeletions.tick}];
   const { router } = deps;
   let timer: ReturnType<typeof setInterval> | undefined,
@@ -84,8 +89,8 @@ export function registerOperationsPlatform(
         if (!["GET", "HEAD"].includes(ctx.req.method ?? "GET")) options.reconciliation?.kick();
       }
     };
-  const privateRegistry=createPrivateRegistryController(store,workloads);
-  registerApplicationUpgrades(store,workloads,safe);
+  const privateRegistry=createPrivateRegistryController(store,workloads,appstore.catalog);
+  registerApplicationUpgrades(store,workloads,safe,appstore.catalog);
   domains.push({actions:()=>[],perform:async()=>fail(400,'unsupported_registry_action'),tick:privateRegistry.tick});
   privateRegistry.register(safe);
   registerImageSources(store,safe);
@@ -185,11 +190,21 @@ export function registerOperationsPlatform(
   };
   router.get(
     "/api/v1/ops/catalog",
-    safe((ctx) => ctx.json({ templates: applicationCatalog, categories: applicationCategories })),
+    safe((ctx) => {
+      const { templates } = appstore.catalog();
+      ctx.json({ templates, categories: catalogCategories(templates), sync: appstore.status() });
+    }),
   );
+  router.post("/api/v1/ops/catalog/refresh", safe(async (ctx) => {
+    ctx.json({ sync: await appstore.refresh() });
+  }));
+  router.post("/api/v1/ops/catalog/import", safe(async (ctx) => {
+    const raw = await ctx.raw(bundleLimit);
+    ctx.json({ sync: appstore.importBundle(raw.toString("utf8")) });
+  }));
   router.post(
     '/api/v1/ops/catalog/:id/preview',
-    safe(async ctx => ctx.json(catalogPreview(ctx.params.id, safeObject(await ctx.body())))),
+    safe(async ctx => ctx.json(catalogPreview(ctx.params.id, safeObject(await ctx.body()), appstore.catalog()))),
   );
   router.post(
     "/api/v1/ops/catalog/:id/install",
@@ -207,10 +222,12 @@ export function registerOperationsPlatform(
       const resources = store.list().filter(
         (r) => publicKinds.has(r.kind) && inCluster(r, ctx.url.searchParams.get("cluster_id")),
       );
+      const catalog = appstore.catalog();
       ctx.json({
+        catalog_sync: appstore.status(),
         resources: resources
           .slice(0, 1000)
-          .map((r) => ({...store.public(r),...(r.kind==='application'?{upgrade:applicationUpgrade(r)}:{})})),
+          .map((r) => ({...store.public(r),...(r.kind==='application'?{upgrade:applicationUpgrade(r,catalog)}:{})})),
         agents: agents(),
         machines: machines(),
         runs: store.actions(),
@@ -404,6 +421,7 @@ export function registerOperationsPlatform(
     tick,
     start() {
       if (timer) return;
+      appstore.start();
       timer = setInterval(
         () => void tick(),
         Math.max(1000, options.intervalMs ?? 15000),
@@ -415,6 +433,7 @@ export function registerOperationsPlatform(
       closed = true;
       if (timer) clearInterval(timer);
       timer = undefined;
+      await appstore.close();
       await Promise.allSettled([...domainTicks.values()]);
       for (const d of domains) await d.close?.();
       await store.close();
