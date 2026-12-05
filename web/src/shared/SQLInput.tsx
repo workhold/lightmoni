@@ -12,6 +12,7 @@ import type {CatalogTable} from './types';
 import './sql.css';
 import {useAppearance} from './appearance';
 import {useI18n} from './i18n';
+import SQLAssist, {type SQLAssistContext} from './SQLAssist';
 const scope=globalThis as typeof globalThis & {MonacoEnvironment?:{getWorker:()=>Worker}};
 scope.MonacoEnvironment={getWorker:()=>new EditorWorker()};
 loader.config({monaco});
@@ -31,7 +32,7 @@ monaco.editor.defineTheme('lightmoni-sql-light',{base:'vs',inherit:true,rules:[{
 
 monaco.editor.defineTheme('lightmoni-sql-dark',{base:'vs-dark',inherit:true,rules:[{token:'keyword',foreground:'C792EA',fontStyle:'bold'},{token:'function',foreground:'82AAFF'},{token:'string',foreground:'A3BE8C'},{token:'string.escape',foreground:'C3E88D'},{token:'number',foreground:'F78C6C'},{token:'variable',foreground:'FFCB6B'},{token:'type',foreground:'89DDFF'},{token:'comment',foreground:'7F8A9B',fontStyle:'italic'},{token:'identifier',foreground:'D8DEE9'}],colors:{'editor.background':'#181B1F','editorLineNumber.foreground':'#687283','editorLineNumber.activeForeground':'#C0C8D3','editor.lineHighlightBackground':'#22252B','editor.selectionBackground':'#304C70','editorIndentGuide.background1':'#313640','editorCursor.foreground':'#82AAFF'}});
 
-export default function SQLInput({value,onChange,height=220,onRun,readOnly=false,tables=[],ariaLabel,dark:darkOverride}:{value:string;onChange?:(value:string)=>void;height?:number|string;onRun?:()=>void;readOnly?:boolean;tables?:CatalogTable[];ariaLabel?:string;dark?:boolean}){
+export default function SQLInput({value,onChange,height=220,onRun,readOnly=false,tables=[],ariaLabel,dark:darkOverride,assist}:{value:string;onChange?:(value:string)=>void;height?:number|string;onRun?:()=>void;readOnly?:boolean;tables?:CatalogTable[];ariaLabel?:string;dark?:boolean;assist?:SQLAssistContext}){
  const {t}=useI18n(),translate=useRef(t);translate.current=t;
  const appearance=useAppearance(),dark=darkOverride??appearance.dark;
  const run=useRef(onRun),catalog=useRef(tables),editor=useRef<monaco.editor.IStandaloneCodeEditor|undefined>(undefined),provider=useRef<monaco.IDisposable|undefined>(undefined),[wrap,setWrap]=useState(true);
@@ -50,5 +51,26 @@ export default function SQLInput({value,onChange,height=220,onRun,readOnly=false
    for(const [label,detail] of fields)suggestions.push({label,insertText:label,detail,kind:kind.Field,range});return {suggestions};
   }});
  }
- return <div className={`lm-sql-editor ${dark?'is-dark':''}`}><div className="lm-sql-editor-bar"><span className="lm-sql-language">SQL</span><span>ClickHouse</span><span className="lm-sql-editor-actions">{onRun&&<span>⌘ / Ctrl + Enter</span>}<Tooltip title={wrap?t('关闭自动换行','Disable word wrap'):t('开启自动换行','Enable word wrap')}><Button size="small" type="text" onClick={()=>setWrap(v=>!v)} aria-pressed={wrap}>{t('换行','Wrap')}</Button></Tooltip><Tooltip title={t('查找 SQL · ⌘ / Ctrl + F','Find SQL · ⌘ / Ctrl + F')}><Button size="small" type="text" onClick={()=>void editor.current?.getAction('actions.find')?.run()}>{t('查找','Find')}</Button></Tooltip></span></div><Editor height={height} language={language} theme={dark?'lightmoni-sql-dark':'lightmoni-sql-light'} value={value} onChange={value=>onChange?.(value??'')} options={{ariaLabel:ariaLabel??t('SQL 查询','SQL query'),minimap:{enabled:false},fontSize:13,fontFamily:'"SFMono-Regular",Consolas,"Liberation Mono",monospace',lineNumbers:'on',lineNumbersMinChars:3,scrollBeyondLastLine:false,automaticLayout:true,wordWrap:wrap?'on':'off',readOnly,padding:{top:10,bottom:10},tabSize:2,renderLineHighlight:'line',quickSuggestions:!readOnly,suggestOnTriggerCharacters:!readOnly,bracketPairColorization:{enabled:true},overviewRulerLanes:0,hideCursorInOverviewRuler:true,scrollbar:{verticalScrollbarSize:8,horizontalScrollbarSize:8}}} onMount={mounted}/></div>;
+ function applyDraft(sql:string){
+  const instance=editor.current,model=instance?.getModel();
+  if(!instance||!model){
+   onChange?.(sql);
+   return;
+  }
+  instance.pushUndoStop();
+  instance.executeEdits('sql-draft',[{range:model.getFullModelRange(),text:sql}]);
+  instance.pushUndoStop();
+ }
+ return <div className={`lm-sql-editor ${dark?'is-dark':''}`}>
+  <div className="lm-sql-editor-bar">
+   <span className="lm-sql-language">SQL</span><span>ClickHouse</span>
+   <span className="lm-sql-editor-actions">
+    {!readOnly&&onChange&&assist&&<SQLAssist key={JSON.stringify([assist,ariaLabel])} context={assist} value={value} onApply={applyDraft}/>}
+    {onRun&&<span>⌘ / Ctrl + Enter</span>}
+    <Tooltip title={wrap?t('关闭自动换行','Disable word wrap'):t('开启自动换行','Enable word wrap')}><Button size="small" type="text" onClick={()=>setWrap(v=>!v)} aria-pressed={wrap}>{t('换行','Wrap')}</Button></Tooltip>
+    <Tooltip title={t('查找 SQL · ⌘ / Ctrl + F','Find SQL · ⌘ / Ctrl + F')}><Button size="small" type="text" onClick={()=>void editor.current?.getAction('actions.find')?.run()}>{t('查找','Find')}</Button></Tooltip>
+   </span>
+  </div>
+  <Editor height={height} language={language} theme={dark?'lightmoni-sql-dark':'lightmoni-sql-light'} value={value} onChange={value=>onChange?.(value??'')} options={{ariaLabel:ariaLabel??t('SQL 查询','SQL query'),minimap:{enabled:false},fontSize:13,fontFamily:'"SFMono-Regular",Consolas,"Liberation Mono",monospace',lineNumbers:'on',lineNumbersMinChars:3,scrollBeyondLastLine:false,automaticLayout:true,wordWrap:wrap?'on':'off',readOnly,padding:{top:10,bottom:10},tabSize:2,renderLineHighlight:'line',quickSuggestions:!readOnly,suggestOnTriggerCharacters:!readOnly,bracketPairColorization:{enabled:true},overviewRulerLanes:0,hideCursorInOverviewRuler:true,scrollbar:{verticalScrollbarSize:8,horizontalScrollbarSize:8}}} onMount={mounted}/>
+ </div>;
 }

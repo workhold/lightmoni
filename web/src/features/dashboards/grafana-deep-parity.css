@@ -100,7 +100,7 @@
 .lm-settings-form{max-width:760px;font-size:13px}
 .lm-dashboard-settings h2{font-size:20px;font-weight:500;margin:0 0 22px}
 .lm-dashboard-settings h3{font-size:16px;font-weight:500}
-.lm-settings-form label,.lm-share-panel>label{display:flex;flex-direction:column;gap:7px;color:var(--lm-text);font-size:13px;margin:0 0 20px}
+.lm-settings-form label,.lm-settings-sql-field,.lm-share-panel>label{display:flex;flex-direction:column;gap:7px;color:var(--lm-text);font-size:13px;margin:0 0 20px}
 .lm-settings-form label .ant-select{width:100%}
 .lm-settings-form .ant-checkbox-wrapper{display:inline-flex;flex-direction:row;gap:0;margin-bottom:0;font-size:13px}
 .lm-settings-hint{font-size:12px;color:var(--lm-muted);line-height:1.7;margin:0 0 20px}

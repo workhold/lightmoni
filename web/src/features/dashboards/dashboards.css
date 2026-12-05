@@ -61,7 +61,7 @@
 
 .lm-leafer-layout.is-compact .lm-panel-drag{cursor:default;touch-action:auto}.lm-leafer-layout.is-compact .lm-panel-grip{display:none}
 
-.lm-query-empty-preview{height:100%;display:flex;align-items:center;justify-content:center}
+.lm-query-empty-preview{flex:1;min-width:0;display:grid;place-items:center;padding:0 12px}
 
 .lm-panel-alert-rule>header{flex-wrap:wrap}.lm-panel-alert-rule>header strong{white-space:nowrap}
 

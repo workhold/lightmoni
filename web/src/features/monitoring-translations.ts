@@ -551,6 +551,7 @@ const translations:Record<string,string>={
  "查询已修改，运行后更新": "Query changed; run it to update",
  "新面板": "New panel",
  "编写 SQL 后运行查询": "Write SQL and run the query",
+ "运行查询后查看预览": "Run the query to see the preview",
  "返回样本的数值分布；原始查询结果可切换查看。": "Distribution of returned sample values; switch views to inspect raw results.",
  "调整图表预览高度": "Resize chart preview",
  "添加查询": "Add query",

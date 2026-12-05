@@ -1356,7 +1356,8 @@ export default function LogExplorePage() {
           <SQLInput
             tables={tables.filter((t) => t.id === spec.table_id)}
             value={spec.sql}
-            onChange={(sql) => setSpec({ ...spec, sql })}
+            assist={{ editor: "logs", table_id: table?.id, parameter_names: Object.keys(spec.params ?? {}) }}
+            onChange={(sql) => setSpec((current) => ({ ...current, sql }))}
             height={110}
             onRun={run}
           />

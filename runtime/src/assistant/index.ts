@@ -67,6 +67,7 @@ import type { CapabilityDispatcher } from "../capabilities/index.js";
 import type { TaskRunStore } from "../server/task-center.js";
 import type { OperationsStore } from "../operations/types.js";
 import { InstrumentationService } from "./instrumentation.js";
+import { generateSQLDraft, readSQLDraft } from "./sql-draft.js";
 import type { ServiceDeploymentStore } from "../server/service-deployments.js";
 import type { TelemetryService } from "../domains/telemetry.js";
 export interface AssistantOptions {
@@ -910,6 +911,61 @@ export function registerAssistant(
       running?.controller.abort();
       ctx.json({ cancelled: !!running });
     }, "cannot cancel assistant turn"),
+  );
+  deps.router.post(
+    route + "/sql-draft",
+    safe(async (ctx) => {
+      const request = readSQLDraft(await body(ctx, ["editor", "instruction", "sql", "table_id", "parameter_names"], 256 << 10));
+      const config = normalize(load());
+      if (!config.enabled || !config.base_url || !config.model)
+        throw new AssistantError(503, "AI provider is not configured or is disabled", "model_unavailable");
+      if (stopping || active.size >= concurrency)
+        throw new AssistantError(429, "assistant is busy; try again shortly", "assistant_busy");
+
+      const controller = new AbortController();
+      const timeout = AbortSignal.timeout(Math.min(idleTurnTimeout, maxTurnDuration));
+      const signal = AbortSignal.any([ctx.signal, controller.signal, timeout]);
+      const turn = id();
+      const activeKey = "sql-draft/" + turn;
+      const recorder = new Recorder(store, "sql-draft", ctx.user.id, "", turn, store.billing(config));
+      let release!: () => void;
+      const done = new Promise<void>(resolve => { release = resolve; });
+      active.set(activeKey, { controller, done });
+      let sequence = 0;
+      let sql: string;
+      try {
+        sql = await generateSQLDraft({
+          request, config, deps, run, signal,
+          onUsage: (type, data) => recorder.record({
+            type, data, sequence: sequence++, session_id: "", turn_id: turn, timestamp: now(),
+          }),
+        });
+        signal.throwIfAborted();
+      } catch (error) {
+        if (ctx.signal.aborted) {
+          ctx.res.end();
+          return;
+        }
+        if (timeout.aborted)
+          throw new AssistantError(504, "SQL draft timed out", "timeout");
+        if (controller.signal.aborted)
+          throw new AssistantError(503, "assistant is shutting down", "assistant_busy");
+        if (error instanceof AssistantError) throw error;
+        if (error instanceof RuntimeError && ["context_limit", "output_limit"].includes(error.code))
+          throw new AssistantError(422, error.message, error.code);
+        throw new AssistantError(502, "SQL draft generation failed", "generation_failed");
+      } finally {
+        try {
+          recorder.finish(signal.aborted ? "cancelled" : "failed");
+        } catch {
+          throw new AssistantError(500, "cannot persist model usage", "accounting_unavailable");
+        } finally {
+          active.delete(activeKey);
+          release();
+        }
+      }
+      ctx.json({ sql });
+    }, "cannot generate SQL draft"),
   );
   deps.router.post(
     route + "/test-connection",

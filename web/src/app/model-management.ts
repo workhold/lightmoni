@@ -134,6 +134,7 @@ export function costAmount(value: number, language: string = 'zh-CN'): string {
 }
 
 export function usageSource(source: string, language: string = 'zh-CN'): string {
+  if (source === 'sql-draft') return language === 'en-US' ? 'AI SQL drafting' : 'AI 帮写 SQL';
   return source === 'assistant' ? (language==='en-US'?'AI assistant (including history compaction)':'AI 助手（含历史整理）') : source === 'connection-test' ? (language==='en-US'?'Connection test':'连接测试') : source === 'code-task' ? (language==='en-US'?'Code task (Pi)':'代码任务（Pi）') : source || (language==='en-US'?'Unknown source':'未知来源');
 }
 
