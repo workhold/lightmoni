@@ -2,7 +2,7 @@
 set -eu
 umask 077
 
-version="0.1.59"
+version="0.1.60"
 fresh="no"
 release_url=""
 release_dir=""
