@@ -1,6 +1,74 @@
 # MCP 接入指南
 
-平台地址为 `https://<平台域名>/api/v1/mcp`。管理员登录后，从侧栏或右上角用户菜单进入 **MCP 接入**。AI/MCP 工具直接执行安全读取或创建提案；管理员审批后由原领域服务执行真实写入或动作。外部客户端不能批准操作、直接 SSH 或读取连接秘密。
+平台地址为 `https://<平台域名>/api/v1/mcp`。管理员登录后，从侧栏或右上角用户菜单进入 **MCP 接入**。外部 AI 可以查询遥测、准备发布部署、创建或修改大盘，并调用其他已获授权的领域工具。提案返回平台审阅入口，管理员确认后由原领域服务执行。
+
+## 发布与大盘
+
+已有客户端使用新流程时，需要签发带对应 scope 的个人令牌，或重新完成 OAuth 授权。
+
+**发布部署** 授予 `platform.propose`、`deployments.read`、`deployments.propose`、`deployments.preflight` 和安装级主机范围。
+
+1. 用 `lightmoni_services_list` 和 `lightmoni_services_get` 查找已登记的服务、目标及发行。缺少服务时用 `lightmoni_platform_plan` 提交 `service.create`，审批后从回执取得服务 ID。对该 ID 提交 `service.target.create` 和 `service.release.create`，两项可以一起审阅。部署目标需要已登记的 `machine_id`、systemd Unit 和发行目录。用 `hosts.read` 可查找主机 ID。
+2. 打开已审批发行的「上传并校验制品」入口，上传 `lightmoni-release-v1.tar.gz`。回读服务详情，等发行状态为 `ready`。原生入口校验制品大小、SHA-256、发行和清单。
+3. 调用 `lightmoni_service_preflight_start`。用 `lightmoni_service_preflight_get` 跟踪返回的预检 ID，要求 `status=completed`、`current=true` 和 `ready=true`。预检确认 Unit 或目录配置有误时，可提交 `service.target.repair`，带上失败预检 ID 和确认过的正确值。审批后用回执中的新预检 ID 核对。
+4. 用 `lightmoni_deployments_plan` 提交服务、目标和发行 ID，返回 `data.proposal.review_url`。管理员审阅原生部署计划并确认后，用 `lightmoni_deployments_get` 和 `lightmoni_deployments_events` 跟踪实际运行结果。
+
+**监控大盘** 授予 `platform.propose`、`dashboards.propose`、`dashboards.detail.read` 和安装级主机范围。发现表和验证查询分别使用 `telemetry.catalog.read` 和 `telemetry.query`，大盘列表和历史使用 `dashboards.read`。
+
+1. 从 `lightmoni_telemetry_catalog` 和 `lightmoni_telemetry_describe` 查找真实表与字段。系统自动上报表可查阅 [系统自动上报表](system-telemetry.md)。
+2. 用 `lightmoni_dashboards_draft` 规范化面板，或者直接向 `lightmoni_platform_plan` 提交 `dashboard.create`。修改时先用 `lightmoni_dashboards_get` 读取 `revision`，再提交 `dashboard.update`，附 `dashboard_id`、`revision` 和要修改的 `patch`。
+3. 管理员打开 `data.proposal.review_url`，审阅并确认。用 `lightmoni_platform_plans_get` 回读批次及大盘 ID，再用 `lightmoni_dashboards_get` 核对保存的面板和修订。
+
+以下是 `lightmoni_platform_plan` 的大盘参数示例。客户端为每次业务请求生成一个新的 `idempotency_key`，范围为 16–128 个字符。
+
+```json
+{
+  "reason": "创建系统日志监控大盘",
+  "idempotency_key": "dashboard-system-logs-001",
+  "changes": [{
+    "action": "dashboard.create",
+    "args": {
+      "title": "系统日志趋势",
+      "panels": [{
+        "title": "每分钟系统日志量",
+        "type": "timeseries",
+        "queries": [{
+          "refId": "A",
+          "sql": "SELECT toStartOfMinute(event_time) AS time, count() AS value FROM lightmoni_log WHERE $__timeFilter(event_time) GROUP BY time ORDER BY time"
+        }]
+      }]
+    }
+  }]
+}
+```
+
+## 与内置助手的能力映射
+
+| 内置助手工作流 | MCP 工具或操作 |
+| --- | --- |
+| 表结构、查询、日志与 Trace | `lightmoni_telemetry_catalog`、`lightmoni_telemetry_describe`、`lightmoni_telemetry_query`、`lightmoni_logs_search`、`lightmoni_traces_get` |
+| 大盘草稿、目录、详情和版本 | `lightmoni_dashboards_draft/list/get/versions`。保存及更新使用 `dashboard.create`、`dashboard.update` |
+| 服务登记、目标、预检、修复与发行 | `service.create`、`service.target.create`、`service.target.repair`、`service.release.create`。固定预检使用 `lightmoni_service_preflight_start/get`，修复回读使用 `lightmoni_service_target_repairs_get` |
+| 部署提案、详情和时间线 | `lightmoni_deployments_plan/list/get/events` |
+| 告警、静默、接手转交、通知重试及值班统计 | `lightmoni_alerts_plan` 与告警读工具。审批可打开返回的 `browser_review_url` |
+| 任务查看、创建/编辑、派发、取消和重试 | `lightmoni_tasks_list/get/plan`、`lightmoni_executions_list/get`、提案与执行索引 |
+| 运维资源、操作和定时计划 | `lightmoni_operations_*`。创建和更新定时计划使用 `schedule.create`、`schedule.update` |
+| 主机信息、连接检查和 SSH 账户元数据 | `lightmoni_hosts_inventory`、`lightmoni_hosts_details_get`、`lightmoni_hosts_operations_get`、`lightmoni_hosts_installation_preflight`、`lightmoni_hosts_ssh_diagnose` |
+| SSH 账户、终端占用和 Docker | `ssh_account.*`、`machine.close_ssh_session`、`docker.install`、`docker.verify`，使用已登记目标和原生回执 |
+| Agent 首装、维护、卸载、批量或运行权限状态 | `lightmoni_agent_installations_plan/get`、`lightmoni_agent_releases_list`、`lightmoni_agent_updates_get`、`lightmoni_agents_rollouts_get`、`lightmoni_agents_uninstallations_get`、`lightmoni_agents_runtime_maintenance_get`。用 `agent.update.plan`、`agent.rollout.plan`、`agent.rollout.group`、`agent.uninstall.plan` 准备原生审批计划 |
+| SDK 插桩扫描、提案与回执 | `lightmoni_code_instrumentation_scan/plan/get` |
+
+表中不带 `lightmoni_` 前缀的操作通过 `lightmoni_platform_plan` 提交。客户端发现的动作按 scope 和主机授权筛选。平台计划支持同一授权下最多 12 项变更。使用原键重放计划，或用 `plan_id` 读取回执。`native_status=awaiting_native_approval` 表示 Agent 原生计划待审阅，请打开对应条目的 `receipt.review_url`。`submitted` 表示已派发，真实结果以原生状态和回执为准。
+
+| 平台计划操作 | 除 `platform.propose` 外所需 scope |
+| --- | --- |
+| `dashboard.*` | `dashboards.propose`、`dashboards.detail.read`，安装级授权 |
+| `service.*` | `deployments.propose`、`deployments.read`，安装级授权 |
+| `schedule.*` | `operations.propose`、`operations.read`，安装级授权 |
+| `ssh_account.*`、`machine.close_ssh_session`、`docker.*` | `hosts.operations.propose`、`hosts.operations.read`，具体已登记主机 |
+| `agent.*` | `agents.maintain.propose`、`agents.read`，计划中所有已登记主机 |
+
+固定 SSH 观测工具使用 `hosts.connectivity.probe`，主机运维详情使用 `hosts.operations.read`。出于现有执行边界，人工审批、凭据提交、制品上传、通用 SSH 脚本和中心 `code_task` 通过各自的 Web 或对话入口。
 
 ## 个人令牌
 
@@ -147,7 +215,7 @@ SDD 167 首版允许描述符标记为 `read + center_read`、风险 `R0/R1` 且
 
 运维提案使用 `lightmoni_operations_plan`，输入 `resource_id`、领域允许的 `operation`、结构化 `input`、原因和稳定幂等键。它只创建 `awaiting_approval` 的原生 Run，不直接执行；管理员仍在原页面审批。审批后的 `queued`、实际执行和 `unknown` 均通过 Run 查询，不能报告为成功。
 
-Agent 首装提案使用 `lightmoni_agent_installations_plan`，必须提供现有主机、成功且新鲜的 `check_id`、固定版本和匹配架构。返回真实 `review_url` 后由管理员在原主机页面审阅；MCP 不执行预检、审批或安装。`running`/`unknown` 和人工结束均不能冒充安装成功。
+Agent 首装先用 `lightmoni_hosts_installation_preflight` 取得成功且新鲜的 `check_id`。通过 `lightmoni_agent_installations_plan` 提供现有主机、预检 ID、固定版本和匹配架构。管理员在 `review_url` 对应主机页面审阅并确认。安装状态通过 `lightmoni_agent_installations_get` 跟踪。
 
 SDK 插桩提案使用 `lightmoni_code_instrumentation_plan`，返回 Diff 摘要和受保护的 `review_url`。管理员通过该原生地址审阅完整 Diff，并在人类会话中调用原 Apply；MCP 不提供 Apply 或 code_task。提案和 Apply 接受不代表遥测已经验证，结果继续通过原计划读取。
 
@@ -169,6 +237,6 @@ SDK 插桩提案使用 `lightmoni_code_instrumentation_plan`，返回 Diff 摘�
 
 设置 `LIGHTMONI_EXTERNAL_URL` 为可信 HTTPS origin（不带路径、查询、凭据），本机调试可用 loopback HTTP。未满足时仅 MCP、PAT/OAuth/服务主体和外部授权管理禁用；统一能力层、会话鉴权的能力 HTTP 与内部助手共享工具继续运行。尚未完成的 MCP 来源提案在授权适配器缺失时拒绝批准；已有外部排队项和自动重试继续绑定原稳定授权，领取前无法复验则拒绝开始。内部助手提案仍可按原人工审批流程处理。代理需保留 Authorization 与 JSON 响应，不缓存授权与工具结果。服务无协议会话，不要求粘性路由或持久 SSE。
 
-固定官方 TypeScript SDK 1.32.2，2025-11-25 为测试基线；2026 协议尚未实现。默认每请求 128 KiB、结构深度16、工具输入16 KiB/输出64 KiB、15秒期限；每主体120请求/分钟、4并发，直接连接来源300请求/分钟。MCP拒绝批量JSON-RPC与URL查询参数。Origin若存在必须精确匹配配置origin；原生客户端可省略，仍需Bearer。
+固定官方 TypeScript SDK 1.32.2，以 MCP 2025-11-25 为验证基线。每请求上限 128 KiB、结构深度 16、输出 64 KiB、15 秒期限。大部分工具输入上限 16 KiB，平台变更允许 96 KiB，大盘草稿允许 48 KiB。每主体 120 请求/分钟、4 并发，直接连接来源 300 请求/分钟。请求使用单条 JSON-RPC、Bearer 鉴权和准确的 Origin。原生客户端可以省略 Origin。 [MCP 工具规范](https://modelcontextprotocol.io/specification/2025-11-25/server/tools)
 
-任务、告警规则/静默/事件值班与通知重试、部署、运维、Agent 首装和 SDK 插桩计划由 AI/MCP 创建提案，管理员在原页面审批后由原领域服务执行真实写入或动作；AI/MCP 不能直接执行或自动批准。服务主体仅限上述固定三种现有任务提案，其他服务提案、任务创建/修改、直接执行或通用持续写授权仍未开放。通知测试、部署回滚/取消/上传、运维资源写入/审批/取消/触发/Schedule 写入、Agent SSH 预检/直接安装/升级/恢复/卸载工具、插桩 Apply/code_task 仍未开放。服务主体授权不增加工具数量，也不改变上述审批边界。遥测查询只复用既有只读 Query，不开放不受约束的任意 SQL 或主机级数据隔离。原有内置 AI 其他工具继续按原权限工作。完整设计见 [平台 MCP 架构](platform-mcp.md) 和 SDD 046 及后续实施记录。
+个人令牌和 OAuth 使用相同的领域权限与审批。服务主体继续使用固定读取和已登记任务动作。安装级工具要求明确授权所有主机。遥测查询通过有界的只读 Query 服务。设计与验收见 [平台 MCP 架构](platform-mcp.md) 和 [SDD 248](../specs/248-mcp-assistant-parity/spec.md)。

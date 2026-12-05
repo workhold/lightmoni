@@ -168,6 +168,12 @@ export interface ServiceDeploymentStore {
   assistantPreflight(input: { service_id: string; target_id: string; refresh?: boolean }, actorID: string, signal: AbortSignal): Promise<{
     service_id: string; target_id: string; review_url: string; preflight: ReturnType<typeof preflightView>;
   }>;
+  preflight: {
+    start(serviceID: string, targetID: string, refresh: boolean, actorID: string): ReturnType<typeof preflightView>;
+    get(serviceID: string, targetID: string, preflightID?: string): ReturnType<typeof preflightView> | null;
+  };
+  previewTargetRepair(input: TargetRepairInput): { revision: string; before: ServiceTargetRepair["before"]; after: ServiceTargetRepair["after"] };
+  applyReviewedTargetRepair(input: TargetRepairInput, actorID: string): ServiceTargetRepair;
   assistantProposeTargetRepair(input: TargetRepairInput, actorID: string): ServiceTargetRepair;
   assistantTargetRepair(repairID: string, actorID: string): ServiceTargetRepair;
 }
@@ -1013,6 +1019,18 @@ export function registerServiceDeployments(
     });
     return { preflight, created: true };
   };
+  const requestPreflight = (latest: ReturnType<typeof latestPreflight>, refresh: boolean, actorID: string) =>
+    latest.view?.current && !refresh ? latest.view : queuePreflight(latest, actorID).preflight;
+  const preflight: ServiceDeploymentStore["preflight"] = {
+    start: (serviceID, targetID, refresh, actorID) => requestPreflight(latestPreflight(serviceID, targetID), refresh, actorID),
+    get(serviceID, targetID, preflightID) {
+      const latest = latestPreflight(serviceID, targetID);
+      if (!preflightID || latest.view?.id === preflightID) return latest.view ?? null;
+      const record = db.get("SELECT * FROM service_target_preflights WHERE id=? AND target_id=?", preflightID, targetID);
+      if (!record) fail(404, "resource_not_found");
+      return preflightView(record, false);
+    },
+  };
   router.post("/api/v1/services/:id/targets/:targetId/preflight", safe(deps, async (ctx) => {
     admin(deps, ctx);
     const input = await body(ctx);
@@ -1048,7 +1066,7 @@ export function registerServiceDeployments(
     };
   };
   const assistantTargetRepair: ServiceDeploymentStore["assistantTargetRepair"] = (repairID, actorID) => repairView(findTargetRepair(repairID, actorID));
-  const assistantProposeTargetRepair: ServiceDeploymentStore["assistantProposeTargetRepair"] = (input, actorID) => db.transaction(() => {
+  const targetRepairPreview = (input: TargetRepairInput) => {
     const latest = latestPreflight(input.service_id, input.target_id), { current } = latest;
     if (!failedCurrentPreflight(latest, input.preflight_id)) fail(409, "target_repair_preflight_not_current");
     const before = { unit: current.config.unit, release_directory: current.config.release_directory };
@@ -1064,13 +1082,17 @@ export function registerServiceDeployments(
     if (directoryChanged && (!preflight.filesystem_check_supported || (preflight.release_directory_exists
       && preflight.release_directory_writable && preflight.current_pointer_valid && preflight.entrypoint_matches)))
       fail(409, "target_repair_directory_issue_not_observed");
-    const { target } = current, afterJSON = JSON.stringify(after);
+    return { latest, before, after };
+  };
+  const assistantProposeTargetRepair: ServiceDeploymentStore["assistantProposeTargetRepair"] = (input, actorID) => db.transaction(() => {
+    const { latest, before, after } = targetRepairPreview(input);
+    const { target, revision } = latest.current, afterJSON = JSON.stringify(after);
     const existing = db.get<TargetRepairRow>(`SELECT * FROM service_target_repairs
       WHERE target_id=? AND preflight_id=? AND created_by=? AND after_json=?`, target.id, input.preflight_id, actorID, afterJSON);
     if (existing) return repairView(existing, latest);
     const repairID = id();
     db.run(`INSERT INTO service_target_repairs(id,target_id,service_id,created_by,preflight_id,target_revision,before_json,after_json,expires_at)
-      VALUES(?,?,?,?,?,?,?,?,?)`, repairID, target.id, target.service_id, actorID, input.preflight_id, current.revision,
+      VALUES(?,?,?,?,?,?,?,?,?)`, repairID, target.id, target.service_id, actorID, input.preflight_id, revision,
       JSON.stringify(before), afterJSON, latest.view!.expires_at);
     return assistantTargetRepair(repairID, actorID);
   });
@@ -1078,29 +1100,29 @@ export function registerServiceDeployments(
     admin(deps, ctx);
     ctx.json(assistantTargetRepair(ctx.params.repairId, ctx.user.id));
   }));
+  const applyTargetRepair = (repairID: string, actorID: string, expectedRevision: unknown) => db.transaction(() => {
+    const row = findTargetRepair(repairID, actorID);
+    if (expectedRevision !== row.target_revision) fail(409, "target_repair_revision_mismatch");
+    const latest = latestPreflight(row.service_id, row.target_id);
+    const proposal = repairView(row, latest);
+    if (proposal.status === "applied") return proposal;
+    if (proposal.status !== "awaiting_approval") fail(409, "target_repair_preflight_not_current");
+    if (db.get(`SELECT 1 FROM deployments WHERE target_id=? AND status IN
+      ('agent_ready','staging','activating','verifying','running','rollback_pending','rolling_back') LIMIT 1`, row.target_id))
+      fail(409, "target_repair_deployment_in_progress");
+    const { target, config } = latest.current;
+    saveTarget(target, target.adapter, safeTargetConfig(target.adapter, { ...config, ...proposal.after }), target.status);
+    const verifiedTarget = latestPreflight(row.service_id, row.target_id);
+    const { preflight } = queuePreflight(verifiedTarget, actorID);
+    db.run("UPDATE service_target_repairs SET applied_at=?,verification_id=? WHERE id=?", nowISO(deps), preflight.id, row.id);
+    return assistantTargetRepair(row.id, actorID);
+  });
   router.post("/api/v1/service-target-repairs/:repairId/apply", safe(deps, async (ctx) => {
     admin(deps, ctx);
     const input = await body(ctx);
     if (Object.keys(input).some(key => !["confirm", "expected_revision"].includes(key)) || input.confirm !== true)
       fail(400, "target_repair_confirmation_required");
-    const value = db.transaction(() => {
-      const row = findTargetRepair(ctx.params.repairId, ctx.user.id);
-      if (input.expected_revision !== row.target_revision) fail(409, "target_repair_revision_mismatch");
-      const latest = latestPreflight(row.service_id, row.target_id);
-      const proposal = repairView(row, latest);
-      if (proposal.status === "applied") return proposal;
-      if (proposal.status !== "awaiting_approval") fail(409, "target_repair_preflight_not_current");
-      if (db.get(`SELECT 1 FROM deployments WHERE target_id=? AND status IN
-        ('agent_ready','staging','activating','verifying','running','rollback_pending','rolling_back') LIMIT 1`, row.target_id))
-        fail(409, "target_repair_deployment_in_progress");
-      const { target, config } = latest.current;
-      saveTarget(target, target.adapter, safeTargetConfig(target.adapter, { ...config, ...proposal.after }), target.status);
-      const verifiedTarget = latestPreflight(row.service_id, row.target_id);
-      const { preflight } = queuePreflight(verifiedTarget, ctx.user.id);
-      db.run("UPDATE service_target_repairs SET applied_at=?,verification_id=? WHERE id=?", nowISO(deps), preflight.id, row.id);
-      return assistantTargetRepair(row.id, ctx.user.id);
-    });
-    ctx.json(value);
+    ctx.json(applyTargetRepair(ctx.params.repairId, ctx.user.id, input.expected_revision));
   }));
 
   router.get("/api/v1/services/:id/releases", safe(deps, (ctx) => { admin(deps, ctx); ctx.json(releases(ctx.params.id)); }));
@@ -1462,7 +1484,7 @@ export function registerServiceDeployments(
     signal.throwIfAborted();
     const first = latestPreflight(service_id, target_id);
     const deadline = performance.now() + 60_000;
-    let preflight = first.view?.current && !refresh ? first.view : queuePreflight(first, actorID).preflight;
+    let preflight = requestPreflight(first, refresh === true, actorID);
     while (preflightPending(preflight.status) && performance.now() < deadline) {
       await delay(1000, undefined, { signal });
       const next = latestPreflight(service_id, target_id);
@@ -1472,6 +1494,16 @@ export function registerServiceDeployments(
     }
     return { service_id, target_id, review_url: `/services?service=${encodeURIComponent(service_id)}`, preflight };
   };
-  return { assistantServices, assistantDeployment, assistantDeploymentEvents, assistantServiceDetails, assistantDeployments, assistantPlan, assistantPreflight, assistantProposeTargetRepair, assistantTargetRepair,
+  return { assistantServices, assistantDeployment, assistantDeploymentEvents, assistantServiceDetails, assistantDeployments, assistantPlan, assistantPreflight, assistantProposeTargetRepair, assistantTargetRepair, preflight,
+    previewTargetRepair(input) {
+      const { latest, before, after } = targetRepairPreview(input);
+      return { revision: latest.current.revision, before, after };
+    },
+    applyReviewedTargetRepair(input, actorID) {
+      return db.transaction(() => {
+        const plan = assistantProposeTargetRepair(input, actorID);
+        return applyTargetRepair(plan.id, actorID, plan.target_revision);
+      });
+    },
     configuration: { serviceInput, targetInput, releaseInput, createService, createTarget, createRelease } };
 }

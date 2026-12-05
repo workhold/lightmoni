@@ -59,6 +59,7 @@ const DEFAULT_LIMITS: CapabilityLimits = {
 const ALL: CapabilityExposure = { assistant: true, mcp: true, http: true };
 const host = (input: any): TargetRef[] => input?.id ? [{ kind: "host", id: input.id }] : [];
 const hostID = (input: any): TargetRef[] => input?.host_id ? [{ kind: "host", id: input.host_id }] : [];
+const machineID = (input: any): TargetRef[] => [{ kind: "host", id: input.machine_id }];
 
 interface Metadata {
   id: string;
@@ -71,8 +72,65 @@ interface Metadata {
   roles?: ("admin" | "member")[];
   limits?: Partial<CapabilityLimits>;
   additionalScopes?: string[];
+  exposure?: CapabilityExposure;
 }
 const METADATA: Record<string, Metadata> = {
+  lightmoni_service_preflight_start: {
+    id: "services.preflight.start", outputSchema: data({ preflight: record, review_url: { type: "string" } }, ["preflight", "review_url"]),
+    risk: "R1", operationKind: "remote_probe", approvalPolicy: "none", idempotencyPolicy: "none",
+    additionalScopes: ["deployments.read"], limits: { ratePerMinute: 20 }, targetResolver: input => [{ kind: "service", id: input.service_id }],
+  },
+  lightmoni_service_preflight_get: {
+    id: "services.preflight.get", outputSchema: data({ preflight: nullOr(record), review_url: { type: "string" } }, ["preflight", "review_url"]),
+    risk: "R1", operationKind: "center_read", approvalPolicy: "none", idempotencyPolicy: "none",
+    targetResolver: input => [{ kind: "service", id: input.service_id }],
+  },
+  lightmoni_service_target_repairs_get: {
+    id: "services.target.repairs.get", outputSchema: data({ repair: record }, ["repair"]),
+    risk: "R1", operationKind: "center_read", approvalPolicy: "none", idempotencyPolicy: "none", targetResolver: () => [],
+  },
+  lightmoni_hosts_operations_get: {
+    id: "hosts.operations.get", outputSchema: data({ host: record }, ["host"]),
+    risk: "R1", operationKind: "center_read", approvalPolicy: "none", idempotencyPolicy: "none", targetResolver: machineID,
+  },
+  lightmoni_hosts_installation_preflight: {
+    id: "hosts.installation.preflight", outputSchema: data({ check: record }, ["check"]),
+    risk: "R1", operationKind: "remote_probe", approvalPolicy: "none", idempotencyPolicy: "none", targetResolver: machineID,
+    limits: { ratePerMinute: 12, concurrency: 2 },
+  },
+  lightmoni_hosts_ssh_diagnose: {
+    id: "hosts.ssh.diagnose", outputSchema: data({ observation: record }, ["observation"]),
+    risk: "R1", operationKind: "remote_probe", approvalPolicy: "none", idempotencyPolicy: "none", targetResolver: machineID,
+    limits: { ratePerMinute: 12, concurrency: 2 },
+  },
+  lightmoni_agents_runtime_maintenance_get: {
+    id: "agents.runtime.maintenance.get", outputSchema: data({ maintenance: nullOr(record), requested_machine_id: { type: "string" } }, ["maintenance", "requested_machine_id"]),
+    risk: "R1", operationKind: "center_read", approvalPolicy: "none", idempotencyPolicy: "none", targetResolver: machineID,
+  },
+  lightmoni_agents_uninstallations_get: {
+    id: "agents.uninstallations.get", outputSchema: data({ uninstallation: record }, ["uninstallation"]),
+    risk: "R1", operationKind: "center_read", approvalPolicy: "none", idempotencyPolicy: "none", targetResolver: machineID,
+  },
+  lightmoni_agents_rollouts_get: {
+    id: "agents.rollouts.get", outputSchema: data({ rollout: record }, ["rollout"]),
+    risk: "R1", operationKind: "center_read", approvalPolicy: "none", idempotencyPolicy: "none", targetResolver: () => [],
+  },
+  lightmoni_platform_plan: {
+    id: "platform.plan", outputSchema: data({ proposal: record, idempotency_replayed: flag }, ["proposal"]),
+    risk: "R2", operationKind: "domain_change", approvalPolicy: "domain_native", idempotencyPolicy: "required_external",
+    exposure: { assistant: false, mcp: true, http: true }, limits: { maxInputBytes: 96 << 10, ratePerMinute: 30 },
+    targetResolver: () => [], // The plan checks the specific scope and host IDs on every typed action.
+  },
+  lightmoni_platform_plans_get: {
+    id: "platform.plans.get", outputSchema: data({ proposal: record }, ["proposal"]),
+    risk: "R1", operationKind: "center_read", approvalPolicy: "none", idempotencyPolicy: "none",
+    exposure: { assistant: false, mcp: true, http: true }, targetResolver: input => [{ kind: "proposal", id: input.plan_id }],
+  },
+  lightmoni_dashboards_draft: {
+    id: "dashboards.draft", outputSchema: data({ draft: record, saved: flag, requires_review: flag }, ["draft", "saved", "requires_review"]),
+    risk: "R0", operationKind: "center_read", approvalPolicy: "none", idempotencyPolicy: "none", targetResolver: () => [],
+    roles: ["admin", "member"], limits: { maxInputBytes: 48 << 10 },
+  },
   lightmoni_hosts_list: {
     id: "hosts.list", outputSchema: listOutput("hosts"), risk: "R0", operationKind: "center_read",
     approvalPolicy: "none", idempotencyPolicy: "none", targetResolver: () => [],
@@ -338,7 +396,7 @@ export function defineCapability(seed: CapabilityDefinitionSeed): CapabilityDefi
   const metadata = METADATA[seed.name];
   if (!metadata) throw Error("Missing capability metadata: " + seed.name);
   return {
-    ...seed, ...metadata, version: 1, exposure: {...ALL}, executionMode: "sync",
+    ...seed, ...metadata, version: 1, exposure: { ...(metadata.exposure ?? ALL) }, executionMode: "sync",
     roles: metadata.roles ?? ["admin"], limits: {...DEFAULT_LIMITS, ...metadata.limits},
     resultProjection: value => value, auditPolicy: "digest_only",
   };
@@ -375,7 +433,7 @@ export function mcpAnnotations(d: Pick<CapabilityDefinition,"effect"|"risk"|"ope
   return {
     readOnlyHint: d.effect === "read",
     destructiveHint: d.effect !== "read" && d.risk === "R3",
-    idempotentHint: d.effect === "read" || d.idempotencyPolicy === "required_external",
+    idempotentHint: d.effect === "read" && d.operationKind !== "remote_probe" || d.idempotencyPolicy === "required_external",
     openWorldHint: d.operationKind === "remote_probe",
   };
 }

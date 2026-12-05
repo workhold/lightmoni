@@ -30,7 +30,7 @@ const responses = (d: CapabilityDefinition) => ({
 });
 
 export function capabilityOpenAPI(deps: Dependencies, dispatcher: CapabilityDispatcher, principal: Principal): Record<string, any> {
-  const visible = new Set(dispatcher.list(principal).map(d => d.name));
+  const visible = new Map(dispatcher.list(principal).map(d => [d.name, d]));
   const definitions = dispatcher.definitions.filter(d => visible.has(d.name) && d.exposure.http);
   const paths: Record<string, any> = {};
   paths["/api/v1/capabilities"] = {
@@ -49,7 +49,7 @@ export function capabilityOpenAPI(deps: Dependencies, dispatcher: CapabilityDisp
   for (const d of definitions) paths[`/api/v1/capabilities/${d.name}/invoke`] = { post: {
     operationId: `invoke_${d.id.replace(/[^A-Za-z0-9_]/g, "_")}`, summary: d.description,
     security: [{ bearerAuth: [] }, { cookieAuth: [] }],
-    requestBody: { required: true, content: { "application/json": { schema: d.inputSchema } } },
+    requestBody: { required: true, content: { "application/json": { schema: visible.get(d.name)!.inputSchema } } },
     responses: responses(d),
     "x-lightmoni-capability": { id: d.id, version: d.version, required_scopes: [d.scope, ...(d.additionalScopes ?? [])],
       allHosts: d.allHosts === true, effect: d.effect, risk: d.risk, operationKind: d.operationKind, idempotencyPolicy: d.idempotencyPolicy },

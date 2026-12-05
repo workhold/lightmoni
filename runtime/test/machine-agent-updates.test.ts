@@ -19,6 +19,7 @@ import { assertNoPendingAgentUpdate, hasPendingAgentUpdate } from "../src/server
 import { TaskRunStore } from "../src/server/task-center.js";
 import { registerAgentJobs } from "./helpers/domain-jobs.js";
 import { SCRIPT_TASK_CAPABILITY } from "../src/shared/task-center.js";
+import { ExecutionGrantRegistry } from "../src/capabilities/execution-grants.js";
 
 const OLD_BOOT = "11111111-1111-4111-8111-111111111111", NEW_BOOT = "22222222-2222-4222-8222-222222222222";
 const oldRelease = { version: "0.1.0", source_revision: "1".repeat(40), build_id: "0.1.0-before", state_schema: 1,
@@ -47,6 +48,7 @@ async function fixture(t: any, healthTimeout = 300, uninstallerUpdated?: boolean
     logger: { info() {}, warn() {}, error() {} },
   } as unknown as Dependencies;
   router.auth = deps.auth;
+  router.externalURL = deps.externalURL;
   const nodes = new NodeStore(db, deps.now), modes = new Map<string, Mode>(), calls: any[] = [], observations = new Map<string, any>(), states = new Map<string, any>(), helpers = new Map<string, any>();
   const credentials = { has: () => true, authenticate: () => ({}) } as any;
   const stoppedWorkerEvidence = "workerStopped=true active=inactive state=inactive load=loaded main=0 control=0 job=0 group=/system.slice/unit populated=0 procs=0";
@@ -135,7 +137,8 @@ async function fixture(t: any, healthTimeout = 300, uninstallerUpdated?: boolean
     }
     throw Error("unexpected fixture SSH command");
   };
-  const machines = registerManagedMachines(deps, { sshRunner: runner, agentCredentials: credentials, downloadsDir: downloads,
+  const executionGrants = new ExecutionGrantRegistry(deps);
+  const machines = registerManagedMachines(deps, { sshRunner: runner, agentCredentials: credentials, downloadsDir: downloads, executionGrants,
     dataDir: directory, updatePollIntervalMs: 5, updateHealthTimeoutMs: healthTimeout, updateDrainTimeoutMs: drainTimeoutMs });
   // Domain tests inject the trusted store's signed-observation view. JWS
   // authentication of that view is covered in privileged-executors.test.ts.
@@ -184,7 +187,7 @@ async function fixture(t: any, healthTimeout = 300, uninstallerUpdated?: boolean
     return tasks;
   };
   const helper=(agentID:string)=>{const host=db.get<any>("SELECT id FROM managed_machines WHERE agent_id=?",agentID);return {id:agentID,machine_id:host.id,agent_id:agentID,install_generation:1};};
-  return { taskStore, helper, helpers, directory, downloads, release, db, deps, user, nodes, machines, request, host, plan, apply, settle, modes, calls, observations, states, credentials,
+  return { taskStore, helper, helpers, directory, downloads, release, db, deps, user, nodes, machines, request, host, plan, apply, settle, modes, calls, observations, states, credentials, executionGrants,
     advance(seconds: number) { clock = new Date(clock.getTime() + seconds * 1000); },
     setRecoveryHook(hook: typeof recoveryHook){recoveryHook=hook;},
     setWorkerEvidence(value:string){workerEvidence=value;}, setRecoveryUnavailable(value:boolean){recoveryUnavailable=value;},
@@ -192,6 +195,27 @@ async function fixture(t: any, healthTimeout = 300, uninstallerUpdated?: boolean
     setProbeHook(hook: typeof probeHook){probeHook=hook;},
     setDownloadHook(hook: typeof downloadHook) { downloadHook = hook; }, origin };
 }
+
+test("external Agent maintenance verifies its grant during preparation and again before dispatch", async t => {
+  const f = await fixture(t);
+  const host = await f.host();
+  let revoked = false;
+  f.executionGrants.use(() => { if (revoked) fail(403, "authorization_revoked"); });
+  const update = await f.machines.agentUpdates!.assistantPlan(host.id, { action: "upgrade", target_sha256: f.release.sha256 },
+    f.user.id, new AbortController().signal, id => f.executionGrants.bind("agent_update", id, {
+      grant_id: "external-fixture-grant", user_id: f.user.id, source: "mcp", reason: "verified test plan",
+    }));
+  assert.equal(update.status, "awaiting_approval");
+  assert.equal(f.calls.length, 1);
+  const path = `/machines/${host.id}/agent-updates/${update.id}/apply`;
+  assert.equal((await f.request(path, "POST", { confirm: true })).status, 403);
+  f.setProbeHook(async () => { revoked = true; });
+  const rejected = await f.request(path, "POST", { confirm: true }, { cookie: "lm_session=fixture", origin: f.deps.externalURL });
+  assert.equal(rejected.status, 403, rejected.raw);
+  assert.equal(rejected.data.error, "authorization_revoked");
+  assert.equal(f.calls.length, 2);
+  assert.equal(f.machines.agentUpdates!.assistantGet(host.id, update.id).status, "awaiting_approval");
+});
 
 test("changing host defaults never replaces an approved SSH login account", async t => {
   const f = await fixture(t), h = await f.host();

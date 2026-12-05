@@ -5,7 +5,7 @@ const CATEGORY: Record<number, string> = {
 const DETAILS = new Set([
   "invalid_input", "invalid_cursor", "capability_not_found", "capability_forbidden", "resource_not_found",
   "scope_required", "host_id_required", "explicit_hosts_required", "assistant_session_required",
-  "idempotency_conflict", "authorization_unavailable", "unsupported_external_proposal", "input_too_large",
+  "idempotency_conflict", "authorization_unavailable", "authorization_revoked", "unsupported_external_proposal", "input_too_large",
   "result_too_large", "output_invalid", "rate_limited", "concurrency_limit", "timeout", "cancelled",
   "capability_unavailable",
   "automation_capability_forbidden", "automation_input_forbidden", "automation_budget_exhausted",

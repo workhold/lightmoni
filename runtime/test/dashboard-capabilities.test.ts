@@ -33,7 +33,7 @@ test("dashboard lists, details and versions use real custom and system records",
   const detail=await f.invoke("lightmoni_dashboards_get",{id:f.custom.id});assert.equal(detail.data.dashboard.description,"Custom dashboard");
   const versions=await f.invoke("lightmoni_dashboards_versions",{id:f.custom.id});assert.deepEqual(versions.data.versions.map((v:any)=>v.revision),[1]);
   await assert.rejects(f.invoke("lightmoni_dashboards_get",{id:"missing"}),/大盘不存在/);
-  assert.equal(f.dispatcher.definitions.some(d=>/save|copy|delete|draft/.test(d.name)),false);
+  assert.equal(f.dispatcher.definitions.some(d=>/save|copy|delete/.test(d.name)),false);
  }finally{f.close();}
 });
 

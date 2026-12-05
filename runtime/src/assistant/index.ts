@@ -90,6 +90,7 @@ export interface AssistantOptions {
   capabilities?: CapabilityDispatcher;
   taskProposals?: TaskProposalService;
   platformActions?: ReadonlyMap<string, PlatformAction>;
+  platformPlans?: PlatformPlans;
   instrumentationWorkspaceRoot?: string;
   instrumentationService?: InstrumentationService;
 }
@@ -306,7 +307,7 @@ export function registerAssistant(
     : undefined;
   const taskProposals = options.taskProposals ?? (options.taskCenter ? new TaskProposalService(deps, options.taskCenter) : undefined);
   const sshCommands = options.machines ? new SSHCommandService(deps, options.machines) : undefined;
-  const platformPlans = options.platformActions ? new PlatformPlans(deps, options.platformActions) : undefined;
+  const platformPlans = options.platformPlans ?? (options.platformActions ? new PlatformPlans(deps, options.platformActions) : undefined);
   const tools: Tool[] =
     options.tools ??
     [

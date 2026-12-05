@@ -248,4 +248,4 @@ SDD 171 仅增加固定 operation 的现有任务服务提案：task.dispatch、
 
 `runtime/src/mcp/` 实现无状态 SDK 传输、专用 PAT 与 OAuth 授权码/PKCE/刷新轮换；用户可在 `/mcp-access` 管理自己的令牌、授权与预注册公共客户端。`/mcp/authorize` 明确选择主机与期限，复用平台登录及 SSO。固定 externalURL 须为 HTTPS origin 或本机 HTTP origin；不满足时禁用 MCP，原平台继续运行。请求有体积、深度、频率、并发及时间上限；协议请求与业务幂等分离，断连后同业务键重试不会重新派发。
 
-实现契约、测试结果、实际客户端覆盖及剩余工作见 [SDD 047](../specs/047-platform-mcp-service/spec.md) 与 [接入指南](mcp.md)。总体设计中尚未落地的部分不构成当前服务能力。
+SDD 248 将类型化平台批次及专用审阅卡扩展至 MCP。发布登记、目标与发行、预检和修复、大盘新建与更新、运维定时计划及已登记主机操作复用对应领域服务。批次和 Agent 原生维护计划绑定原授权，审批和未开始动作复验授权。详情见 [系统设计](system-design.md#mcp-与内置助手的领域能力sdd-248)、[接入指南](mcp.md) 与 [SDD 248](../specs/248-mcp-assistant-parity/spec.md)。
