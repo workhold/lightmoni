@@ -5,3 +5,8 @@
 .lm-sql-editor .monaco-editor .suggest-widget{box-shadow:0 6px 18px #2130471f}
 @media(max-width:600px){.lm-sql-editor-actions>span{display:none}}
 .lm-sql-editor.is-dark{background:#181b1f;border-color:#343940}.lm-sql-editor.is-dark .lm-sql-editor-bar{background:#22252b;border-color:#343940;color:#a6adba}.lm-sql-editor.is-dark .lm-sql-language{color:#d8d9da}.lm-sql-editor.is-dark .lm-sql-editor-actions .ant-btn{color:#a6adba}
+.lm-sql-editor .lm-sql-editor-actions .lm-sql-assist-trigger.ant-btn:not(:disabled){color:var(--lm-accent);font-weight:600}
+.lm-sql-assist-form{display:grid;gap:8px}
+.lm-sql-assist-form>label,.lm-sql-assist-result>strong{font-weight:600}
+.lm-sql-assist-result{display:grid;gap:8px;min-width:0;margin-top:6px}
+.lm-sql-assist-result pre{margin:0;max-height:min(32vh,300px);overflow:auto;padding:12px;border:1px solid var(--lm-border);border-radius:6px;background:var(--lm-raised);color:var(--lm-text)}

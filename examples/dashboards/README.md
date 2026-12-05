@@ -2,7 +2,7 @@
 
 截图和录屏位于本机 [`artifacts/screenshots/examples/dashboards/evidence/`](../../artifacts/screenshots/examples/dashboards/evidence/)，由 Git 忽略；JSON 报告继续保留在 `evidence/`。
 
-先启动真实主服务、ClickHouse、Agent，并执行 Go 与 Node SDK demo。Web 的“大盘 → 从采集数据快速开始”读取 `/api/v1/templates`，SQL 与物理表来自实时目录。页面可创建多张大盘，编辑面板查询和类型化变量后通过保存弹层保存；修改已有定义携带 revision，遇到 409 可保留草稿并另存副本。
+先启动主服务、ClickHouse、Agent，并执行 Go 与 Node SDK demo。在监控大盘页新建大盘，再在面板编辑器中选择采集模板。面板模板通过 `/api/v1/templates` 读取，SQL 与查询表来自实时目录。编辑面板查询和类型化变量后保存大盘。修改已有大盘时携带 revision，遇到 409 可保留草稿并另存副本。
 
 `http-overview.json` 对应 demo 的 `metric_http_sum` 和 `log_app`。通过已登录会话将 JSON 提交到 `POST /api/v1/dashboards` 可保存；不存在这些表时先执行 demo，不要直接复制到其他表结构。UI 不依赖此文件，实时目录模板不需要预先导入。
 

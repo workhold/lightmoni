@@ -20,6 +20,7 @@ import {clearOpsOverviewCache} from './ops-overview-cache';
 import './navigation.css';
 const McpAccessPage=lazy(loadMcpAccessPage);
 const McpAuthorizationPage=lazy(()=>loadMcpAccessPage().then(module=>({default:module.McpAuthorizationPage})));
+const McpPlanPage=lazy(()=>loadMcpAccessPage().then(module=>({default:module.McpPlanPage})));
 const AdminPage=lazy(loadAdminPage);
 const HostMonitoring=lazy(loadHostMonitoring);
 const SystemMonitoring=lazy(loadSystemMonitoring);
@@ -91,6 +92,8 @@ export default function Root(){
     <Route path="/applications/:id/monitoring" element={user.role==='admin'?<ApplicationMonitoring/>:<Navigate to="/settings" replace/>}/>
     <Route path="/websites/:id/monitoring" element={user.role==='admin'?<WebsiteMonitoring/>:<Navigate to="/settings" replace/>}/>
     <Route path="/mcp-access" element={<McpAccessPage user={user}/>}/>
+    <Route path="/mcp-access/plans/:id" element={<McpPlanPage user={user}/>}/>
+    <Route path="/mcp-access/alert-proposals/:id" element={<McpPlanPage user={user} kind="alert"/>}/>
     <Route path="/mcp/authorize" element={<McpAuthorizationPage user={user}/>}/>
 
     <Route path="/settings" element={<PersonalSettings user={user} onUserUpdated={setUser}/>}/>

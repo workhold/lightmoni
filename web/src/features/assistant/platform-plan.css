@@ -1,0 +1,15 @@
+.lm-platform-plan ol {
+  padding-inline-start: 24px;
+  overflow-wrap: anywhere;
+}
+.lm-platform-plan li + li {
+  margin-block-start: 8px;
+}
+.lm-platform-plan-preview {
+  max-height: 40vh;
+  overflow: auto;
+  padding: 12px;
+  background: var(--lm-surface);
+  border: 1px solid var(--lm-border);
+  border-radius: 6px;
+}

@@ -26,21 +26,34 @@ try{
  await json('/auth/login',{method:'POST',data:{name:process.env.LIGHTMONI_TEST_USER??'local-admin',password:process.env.LIGHTMONI_TEST_PASSWORD??'local-demo-password'}});
  const panel={id:crypto.randomUUID(),title:'查询预览 QA',type:'stat',queries:[{refId:'A',sql:'SELECT 1 AS value'}],options:{y:'value'},grid:{x:0,y:0,w:12,h:7}};
  const fixture=await json('/dashboards',{method:'POST',data:{title:originalTitle,description:'检索标记 '+unique,panels:[panel],variables:[],range:{from:'now-1h',to:'now'},refresh:0}});owned.add(fixture.id);
- let rejectList=false,rejectCatalog=true,holdList=true;
+ let rejectList=false,rejectCatalog=true,holdList=true,catalogRequests=0;
  const listGate=new Promise(resolve=>{releaseList=resolve;});
  await page.route('**/api/v1/dashboards',async route=>{if(route.request().method()!=='GET')return route.fallback();if(holdList)await listGate;if(rejectList)return route.fulfill({status:503,json:{error:'QA 列表暂不可用'}});await route.fallback().catch(()=>{});});
- await page.route('**/api/v1/catalog/tables',route=>rejectCatalog?route.fulfill({status:503,json:{error:'QA 数据目录暂不可用'}}):route.fallback());
+ await page.route('**/api/v1/catalog/tables',route=>{
+  catalogRequests++;
+  return rejectCatalog?route.fulfill({status:503,json:{error:'QA 数据目录暂不可用'}}):route.fallback();
+ });
+ await page.goto(base+'/overview');
+ await expect(page.getByRole('link',{name:'打开监控大盘'})).toBeVisible();
+ await expect(page.getByText('已接入的数据',{exact:true})).toHaveCount(0);
  await page.goto(base+'/dashboards');await expect(page.getByText('读取中',{exact:true})).toBeVisible();await expect(page.locator('.lm-dashboard-list .ant-spin')).toBeVisible();
  holdList=false;releaseList();await expect(page.getByRole('button',{name:originalTitle,exact:true})).toBeVisible();
- await expect(page.getByText('数据表与模板读取失败：QA 数据目录暂不可用',{exact:true})).toBeVisible();rejectCatalog=false;await page.getByRole('button',{name:'重试数据目录',exact:true}).click();await expect(page.locator('.lm-template-grid .lm-template').first()).toBeVisible();await expect(page.getByText('数据表与模板读取失败：QA 数据目录暂不可用',{exact:true})).toHaveCount(0);
- checks.push('列表加载可见；数据目录失败独立提示，重试后真实模板恢复');
+ await expect(page.getByRole('heading',{name:'从采集数据快速开始',exact:true})).toHaveCount(0);
+ await expect(page.getByRole('button',{name:'新建大盘',exact:true})).toBeVisible();
+ expect(catalogRequests).toBe(0);
+ checks.push('概览保留导航；大盘仅展示列表操作且不请求模板目录');
  rejectList=true;await page.getByRole('button',{name:'刷新列表',exact:true}).click();await expect(page.getByText('QA 列表暂不可用',{exact:true})).toBeVisible();await expect(page.getByRole('button',{name:originalTitle,exact:true})).toBeVisible();rejectList=false;await page.getByRole('button',{name:'重试列表',exact:true}).click();await expect(page.getByText('QA 列表暂不可用',{exact:true})).toHaveCount(0);checks.push('刷新失败保留现有列表；列表重试实际重新读取');
  const search=page.getByLabel('搜索大盘',{exact:true});await search.fill('  检索标记 '+unique+'  ');await expect(page.locator('.lm-dashboard-list .ant-table-row')).toHaveCount(1);await search.fill('missing-'+unique);await expect(page.getByText('没有匹配的大盘',{exact:true})).toBeVisible();await page.getByRole('button',{name:'清除搜索',exact:true}).click();await expect(page.getByRole('button',{name:originalTitle,exact:true})).toBeVisible();checks.push('名称/描述搜索忽略首尾空格；无结果提供清除搜索');await shot('list-desktop');
- await page.getByRole('button',{name:'收起导航',exact:true}).click();for(const width of [750,390]){await page.setViewportSize({width,height:900});await noOverflow();await expect(page.locator('.lm-dashboard-list th')).toHaveCount(3);if(width===390)expect(await page.locator('.lm-dashboard-list .ant-table-content').evaluate(node=>node.scrollWidth>node.clientWidth)).toBe(true);if(width===390)expect(await page.locator('.lm-template-grid').evaluate(node=>getComputedStyle(node).gridTemplateColumns.split(' ').length)).toBe(1);await shot('list-'+width);if(width===390)await shot('list-390-viewport',false);}
- checks.push('750/390px 页面无横向溢出；窄屏表格内部可滚动，模板单列');
+ await page.getByRole('button',{name:'收起导航',exact:true}).click();for(const width of [750,390]){await page.setViewportSize({width,height:900});await noOverflow();await expect(page.locator('.lm-dashboard-list th')).toHaveCount(3);if(width===390)expect(await page.locator('.lm-dashboard-list .ant-table-content').evaluate(node=>node.scrollWidth>node.clientWidth)).toBe(true);await shot('list-'+width);if(width===390)await shot('list-390-viewport',false);}
+ checks.push('750/390px 页面无横向溢出，窄屏表格内部可滚动');
  await page.setViewportSize({width:1440,height:1000});let rejectDetail=true,detailRequests=0;
  await page.route('**/api/v1/dashboards/'+fixture.id,route=>{if(route.request().method()!=='GET')return route.fallback();detailRequests++;return rejectDetail?route.fulfill({status:503,json:{error:'QA 详情读取失败'}}):route.fallback();});
  await page.getByRole('button',{name:originalTitle,exact:true}).click();await expect(page.getByText('QA 详情读取失败',{exact:true})).toBeVisible();const beforeRetry=detailRequests;rejectDetail=false;await page.getByRole('button',{name:/^重\s*试$/}).click();await expect(page.getByRole('heading',{name:originalTitle,exact:true})).toBeVisible();expect(detailRequests).toBeGreaterThan(beforeRetry);await expect(page.locator('.lm-dashboard-stat strong')).toHaveText('1.00');checks.push('详情失败后重试发起新的 GET，真实查询结果恢复');
+ await expect(page.getByText('数据表与模板读取失败：QA 数据目录暂不可用',{exact:true})).toBeVisible();
+ rejectCatalog=false;
+ await page.getByRole('button',{name:'重试数据目录',exact:true}).click();
+ await expect(page.getByText('数据表与模板读取失败：QA 数据目录暂不可用',{exact:true})).toHaveCount(0);
+ checks.push('大盘详情仍读取数据和模板，目录故障可以重试');
  await page.getByRole('button',{name:'编辑 查询预览 QA',exact:true}).click();await page.getByRole('textbox',{name:'面板名称',exact:true}).fill('保留的未保存输入');await page.getByRole('button',{name:'应用到大盘',exact:true}).click();await expect(page.getByText('未保存更改',{exact:true})).toBeVisible();await page.getByRole('button',{name:'所有大盘',exact:true}).click();await expect(page.getByRole('dialog',{name:'有未保存的大盘更改',exact:true})).toBeVisible();await page.getByRole('button',{name:'继续编辑',exact:true}).click();await page.reload();await expect(page.getByText('保留的未保存输入',{exact:true}).first()).toBeVisible();await expect(page.getByText('未保存更改',{exact:true})).toBeVisible();
  await page.getByRole('button',{name:'保存更改',exact:true}).click();const saveDialog=page.getByRole('dialog',{name:'保存大盘',exact:true}),title=saveDialog.getByRole('textbox',{name:'大盘名称',exact:true});await title.fill(savedTitle);
  let rejectSave=true,holdSave=false;const saveGate=new Promise(resolve=>{releaseSave=resolve;});

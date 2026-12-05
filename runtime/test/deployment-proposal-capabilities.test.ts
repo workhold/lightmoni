@@ -36,6 +36,48 @@ function fixture() {
 }
 const input={service_id:serviceID,target_id:"target-one",release_id:"release-one",reason:"review deployment",idempotency_key:"deploy-one"};
 
+test("external target preflight queues once, returns native readiness and supports a deployment proposal", async () => {
+  const f = fixture();
+  try {
+    const target = { service_id: serviceID, target_id: "target-one" };
+    f.db.run("UPDATE service_targets SET config_json=? WHERE id=?", JSON.stringify({ unit: "checkout.service", release_directory: "/opt/checkout" }), target.target_id);
+    f.db.run("UPDATE releases SET artifact_digest=?,artifact_format='lightmoni-release-v1.tar.gz',manifest_json=? WHERE id=?", "a".repeat(64),
+      JSON.stringify({ schema_version: 1, service_id: serviceID, version: "2026.11.14", architecture: "any", entrypoint: "run" }), input.release_id);
+    const reader = { ...f.principal, scopes: ["deployments.read"] };
+    assert.equal((await f.invoke("lightmoni_service_preflight_get", target, reader)).data.preflight, null);
+    await assert.rejects(f.invoke("lightmoni_service_preflight_start", target, reader), /capability_forbidden/);
+    const queued = (await f.invoke("lightmoni_service_preflight_start", target)).data.preflight;
+    const pending = (await f.invoke("lightmoni_service_preflight_start", { ...target, refresh: true })).data.preflight;
+    assert.equal(queued.id, pending.id);
+    assert.equal(pending.status, "queued");
+    assert.equal(pending.ready, false);
+    const job = f.jobs.claim("agent-one", ["systemd.probe"]);
+    assert.ok(job);
+    const action = job.actions[0] as { preflightID: string; targetRevision: string };
+    f.jobs.event("agent-one", job.id, { lease_id: job.lease_id, sequence: 1, phase: "accepted", summary: "accepted" });
+    f.jobs.event("agent-one", job.id, { lease_id: job.lease_id, sequence: 2, phase: "preflighting", summary: "probe" });
+    f.jobs.result("agent-one", job.id, { lease_id: job.lease_id, state: "succeeded", summary: "observed", snapshot: { preflight: {
+      provider: "systemd", ready: true, systemd_available: true, unit_exists: true, active_state: "active", enabled: true,
+      unit_file_state: "enabled", filesystem_check_supported: true, release_directory_exists: true, release_directory_writable: true,
+      entrypoint_matches: true, current_pointer_valid: true, current_version: "v1", observed_at: f.deps.now().toISOString(),
+      preflight_id: action.preflightID, target_revision: action.targetRevision,
+    }, health: { healthy: true } } });
+    const observed = (await f.invoke("lightmoni_service_preflight_get", { ...target, preflight_id: queued.id }, reader)).data.preflight;
+    assert.equal(observed.status, "completed");
+    assert.equal(observed.current, true);
+    assert.equal(observed.ready, true);
+    assert.equal((await f.invoke("lightmoni_service_preflight_start", target)).data.preflight.id, queued.id);
+    const proposal = (await f.invoke("lightmoni_deployments_plan", input)).data;
+    assert.equal(proposal.plan.plan.provider_plan_status, "ready");
+    assert.equal(proposal.plan.plan.preflight.id, queued.id);
+    assert.equal(proposal.proposal.status, "awaiting_approval");
+    assert.equal(f.db.get<{ n: number }>("SELECT count(*) n FROM agent_jobs")!.n, 1);
+    const refresh = (await f.invoke("lightmoni_service_preflight_start", { ...target, refresh: true })).data.preflight;
+    assert.notEqual(refresh.id, queued.id);
+    assert.equal((await f.invoke("lightmoni_service_preflight_get", { ...target, preflight_id: queued.id }, reader)).data.preflight.current, false);
+  } finally { await f.close(); }
+});
+
 test("external deployment plans preserve native review, idempotency and stable grant binding",async()=>{
  const f=fixture();try{
   const created=await f.invoke("lightmoni_deployments_plan",input),proposal=created.data.proposal;assert.equal(proposal.status,"awaiting_approval");assert.equal(proposal.native_status,"awaiting_approval");assert.ok(proposal.review_url.startsWith("https://moni.example.test/"));

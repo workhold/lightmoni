@@ -27,6 +27,7 @@ interface ServiceAccount {
   max_invocations: number; invocation_count: number; created_at: string; expires_at: string; revoked_at: string;
 }
 const automationDefinition = (d: CapabilityDefinition) => (d.effect === "read" && d.operationKind === "center_read"
+  && !["platform.plans.get", "dashboards.draft"].includes(d.id)
   && ["R0", "R1"].includes(d.risk) && d.exposure.mcp && d.exposure.http && d.roles.includes("admin"))
   || (d.id === "tasks.plan" && d.name === "lightmoni_tasks_plan" && d.version === 1 && d.effect === "propose"
   && d.risk === "R2" && d.operationKind === "domain_change" && d.exposure.mcp && d.exposure.http && d.roles.includes("admin"));

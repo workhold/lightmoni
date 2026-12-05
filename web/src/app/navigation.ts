@@ -6,6 +6,7 @@ export const navigationGroups=[
   {path:'/assistant',label:'AI 助手',english:'AI assistant',icon:MessageOutlined,adminOnly:false},
  ]},
  {id:'monitoring',label:'监控分析',english:'Monitoring',items:[
+  {path:'/system/monitoring',label:'系统监控',english:'System monitoring',icon:DashboardOutlined,adminOnly:false},
   {path:'/dashboards',label:'监控大盘',english:'Dashboards',icon:AppstoreOutlined,adminOnly:false},
   {path:'/logs',label:'日志探索',english:'Log explorer',icon:SearchOutlined,adminOnly:false},
   {path:'/alerts',label:'告警中心',english:'Alerts',icon:BellOutlined,adminOnly:false},
@@ -25,7 +26,6 @@ export const navigationGroups=[
   {path:'/data-management',label:'数据管理',english:'Data management',icon:DatabaseOutlined,adminOnly:false},
  ]},
  {id:'settings',label:'系统设置',english:'Settings',items:[
-  {path:'/system/monitoring',label:'系统监控',english:'System monitoring',icon:DashboardOutlined,adminOnly:false},
   {path:'/system/backups',label:'备份与迁移',english:'Backup & migration',icon:DatabaseOutlined,adminOnly:true},
   {path:'/mcp-access',label:'MCP 接入',english:'MCP access',icon:ApiOutlined,adminOnly:false},
   {path:'/settings',label:'个人设置',english:'Personal settings',icon:SettingOutlined,adminOnly:false},

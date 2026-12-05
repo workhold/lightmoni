@@ -91,11 +91,11 @@ function AppliedResult({proposal}: {proposal: AlertChangeProposal}) {
   </div>;
 }
 
-export default function AlertProposalProgress({tool}: {tool: ToolTrace}) {
+export default function AlertProposalProgress({tool, reference}: {tool?: ToolTrace; reference?: string}) {
  const {language,t}=useI18n();
 
-  const initial = proposalFrom((tool.result as {proposal?: unknown} | undefined)?.proposal);
-  const proposalId = initial?.id;
+  const initial = proposalFrom((tool?.result as {proposal?: unknown} | undefined)?.proposal);
+  const proposalId = initial?.id ?? reference;
   const [proposal, setProposal] = useState(initial);
   const [verified, setVerified] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
@@ -181,10 +181,10 @@ export default function AlertProposalProgress({tool}: {tool: ToolTrace}) {
 
   const expired = !!proposal && Date.parse(proposal.expires_at) <= now;
   const status = !verified ? refreshing ? t("核验中","Verifying") : t("状态未确认","Status unverified") : proposal?.status === 'completed' ? t("已应用","Applied") : expired ? t("已过期","Expired") : t("待确认","Awaiting confirmation");
-  const toolError = !initial && tool.status === 'error' ? (tool.result as {error?: string} | undefined)?.error : undefined;
+  const toolError = !initial && tool?.status === 'error' ? (tool.result as {error?: string} | undefined)?.error : undefined;
   return <div className="lm-assistant-alert-proposal">
-    <div className="lm-assistant-code-task-header"><Space wrap><BellOutlined/><strong>{t("告警变更提案","Alert change proposal")}</strong><Tag color={verified && proposal?.status === 'completed' ? 'success' : 'warning'}>{proposalId ? status : tool.status === 'running' ? t("准备中","Preparing") : t("准备失败","Preparation failed")}</Tag></Space>{proposalId && <Button size="small" type="text" icon={<ReloadOutlined/>} loading={refreshing} disabled={applying} onClick={() => void refreshProposal()}>{t("刷新提案","Refresh proposal")}</Button>}</div>
-    {!proposal && <p>{toolError || (tool.status === 'running' ? t("正在读取配置并准备变更提案…","Reading configuration and preparing a change proposal…") : t("未收到可核验的提案，请重新准备。","No verifiable proposal received. Prepare a new one."))}</p>}
+    <div className="lm-content-toolbar lm-assistant-code-task-header"><Space wrap><BellOutlined/><strong>{t("告警变更提案","Alert change proposal")}</strong><Tag color={verified && proposal?.status === 'completed' ? 'success' : 'warning'}>{proposalId ? status : tool?.status === 'running' ? t("准备中","Preparing") : t("准备失败","Preparation failed")}</Tag></Space>{proposalId && <Button size="small" type="text" icon={<ReloadOutlined/>} loading={refreshing} disabled={applying} onClick={() => void refreshProposal()}>{t("刷新提案","Refresh proposal")}</Button>}</div>
+    {!proposal && !reference && <p>{toolError || (tool?.status === 'running' ? t("正在读取配置并准备变更提案…","Reading configuration and preparing a change proposal…") : t("未收到可核验的提案，请重新准备。","No verifiable proposal received. Prepare a new one."))}</p>}
     {refreshError && <Alert type="warning" showIcon title={t("无法核验当前提案，暂不能确认","Could not verify the proposal; confirmation is unavailable")} description={refreshError}/>}
     {applyError && <Alert type="error" showIcon title={t("变更尚未确认应用","Change application is not yet verified")} description={t(`${applyError}；请刷新提案后核验当前状态。`,`${applyError}; refresh the proposal to verify the current status.`)}/>}
     {proposal && <ProposalDetails proposal={proposal}/>}

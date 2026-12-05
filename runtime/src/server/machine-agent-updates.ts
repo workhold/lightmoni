@@ -7,6 +7,7 @@ import { pipeline } from "node:stream/promises";
 import { hash, id, token } from "../shared/crypto.js";
 import { checkRequestOrigin, fail, HTTPError } from "../shared/http.js";
 import type { Context, Dependencies, Handler, Module } from "../shared/types.js";
+import type { ExecutionGrantRegistry } from "../capabilities/execution-grants.js";
 import { assertNoPendingMachineInstallation } from "./machine-installations-guard.js";
 import { assertNoPendingAgentRuntime } from "./machine-agent-runtime-guard.js";
 import { validAgentRuntimeObservation } from "./machine-agent-runtime.js";
@@ -33,11 +34,11 @@ type UpgradeReference = { machine_id: string; update_id: string };
 interface RolloutView { id: string; status: string; target_sha256: string; acknowledged_json: string; items: { machine_id: string; machine_name: string; update_id: string; status: AgentUpdateStatus; update: AgentUpdate }[]; [key: string]: any }
 export interface AgentUpdateStore extends Module {
   listReleases(): AgentRelease[];
-  assistantPlan(machineID: string, input: AgentUpdateInput, actorID: string, signal: AbortSignal): Promise<AgentUpdate>;
+  assistantPlan(machineID: string, input: AgentUpdateInput, actorID: string, signal: AbortSignal, bind?: (id: string) => void): Promise<AgentUpdate>;
   assistantGet(machineID: string, operationID: string): AgentUpdate;
-  assistantPlanRollout(machineIDs: string[], actorID: string, signal: AbortSignal): Promise<RolloutView>;
+  assistantPlanRollout(machineIDs: string[], actorID: string, signal: AbortSignal, bind?: (id: string) => void): Promise<RolloutView>;
   assistantGetRollout(rolloutID: string): RolloutView;
-  assistantGroupUpgrades(updates: UpgradeReference[], actorID: string, requireAll?: boolean): {id: string; update_ids: string[]} | undefined;
+  assistantGroupUpgrades(updates: UpgradeReference[], actorID: string, requireAll?: boolean, bind?: (id: string) => void): {id: string; update_ids: string[]} | undefined;
   list(machineID: string): AgentUpdate[];
   pending(machineID: string): { id: string; status: AgentUpdateStatus } | undefined;
   assertFree(machineID: string): void;
@@ -51,7 +52,7 @@ export interface AgentUpdateAccess {
   executionStatus?(machineID: string): ReturnType<PrivilegedExecutorStore["getStatus"]> | undefined;
   busy: BusyLane; runner: SSHRunner; safe(handler: Handler): Handler;
 }
-interface Options { downloadsDir: string; dataDir: string; credentials?: AgentCredentialStore; pollIntervalMs?: number; healthTimeoutMs?: number; drainTimeoutMs?: number }
+interface Options { downloadsDir: string; dataDir: string; credentials?: AgentCredentialStore; pollIntervalMs?: number; healthTimeoutMs?: number; drainTimeoutMs?: number; executionGrants?: ExecutionGrantRegistry }
 const ACTIVE = "('awaiting_approval','running','verifying','unknown')";
 const WORKING = new Set(["running", "verifying"]);
 const SHA = /^[a-f0-9]{64}$/;
@@ -228,7 +229,7 @@ export function registerMachineAgentUpdates(deps: Dependencies, access: AgentUpd
       && Number.isSafeInteger(identity.uid) && identity.uid > 0 && Number.isSafeInteger(identity.gid) && identity.gid > 0
       ? helper : null;
   };
-  const plan = async (machineID: string, input: AgentUpdateInput, actorID: string, signal: AbortSignal, mode: "review" | "assistant" | "automatic" = "review", allowForce = false): Promise<AgentUpdate> => {
+  const plan = async (machineID: string, input: AgentUpdateInput, actorID: string, signal: AbortSignal, mode: "review" | "assistant" | "automatic" = "review", allowForce = false, bind?: (id: string) => void): Promise<AgentUpdate> => {
     const automaticTarget = mode === "automatic";
     const waitForActiveWork = mode !== "review";
     fields(input, ["credential_id", "target_sha256", "action", "force_unknown", "force_reason"]);
@@ -302,6 +303,7 @@ export function registerMachineAgentUpdates(deps: Dependencies, access: AgentUpd
         db.run("INSERT INTO machine_agent_updates(id,machine_id,agent_id,credential_id,action,status,plan_json,created_at,created_by) VALUES(?,?,?,?,?,'awaiting_approval',?,?,?)",
           operationID, machine.id, machine.agent_id, credential.id, input.action, JSON.stringify(planBody), at(), actorID);
         event(operationID,"ready");
+        bind?.(operationID);
       });
       pruneCache();
       return view(row(machine.id, operationID));
@@ -454,6 +456,11 @@ export function registerMachineAgentUpdates(deps: Dependencies, access: AgentUpd
     const rollout = rolloutID ? rolloutRow(rolloutID) : undefined;
     if (membership && (membership.rollout_id !== rolloutID || rollout?.status !== "running")) fail(409, "此维护属于更新批次，请从批次审阅并按顺序执行");
     if (rollout) requireRolloutApprover(rollout, actorID);
+    const recheckGrant = () => {
+      options.executionGrants?.assert("agent_update", operationID, false, actorID);
+      if (rolloutID) options.executionGrants?.assert("agent_rollout", rolloutID, false, actorID);
+    };
+    recheckGrant();
     const batchApproval = rollout ? String(rollout.approved_at) : undefined;
     const operation = row(machineID, operationID);
     if (operation.status !== "awaiting_approval") fail(409, "维护计划已执行或不可用，不能重复执行");
@@ -475,6 +482,7 @@ export function registerMachineAgentUpdates(deps: Dependencies, access: AgentUpd
         requireRolloutApprover(latest, actorID);
       }
       assertPlan(operation, true, true, batchApproval); access.credential(machineID, credential.id);
+      recheckGrant();
       const downloadToken = "lm_update_" + token();
       const startDeadline = new Date(deps.now().getTime() + 180_000).toISOString();
       const request: AgentUpdateStartRequest = { operation_id: operation.id, expected_agent_id: operation.agent_id,
@@ -724,7 +732,7 @@ export function registerMachineAgentUpdates(deps: Dependencies, access: AgentUpd
     operations.forEach((operation, position) => db.run("INSERT INTO agent_update_rollout_items(rollout_id,machine_id,update_id,position) VALUES(?,?,?,?)",
       rolloutID, operation.machine_id, operation.id, position));
   };
-  const assistantGroupUpgrades = (references: UpgradeReference[], actorID: string, requireAll = false) => db.transaction(() => {
+  const assistantGroupUpgrades = (references: UpgradeReference[], actorID: string, requireAll = false, bind?: (id: string) => void) => db.transaction(() => {
     const unique = [...new Map(references.map(ref => [ref.update_id, ref])).values()];
     const operations = unique.map(ref => row(ref.machine_id, ref.update_id)).filter(operation =>
       operation.status === "awaiting_approval" && operation.action === "upgrade" && operation.created_by === actorID &&
@@ -739,6 +747,7 @@ export function registerMachineAgentUpdates(deps: Dependencies, access: AgentUpd
       fail(400, "每批请选择 1–20 台不同主机");
     const rolloutID = id();
     saveRollout(rolloutID, operations, actorID, "", false, true);
+    bind?.(rolloutID);
     return { id: rolloutID, update_ids: operations.map(operation => operation.id as string) };
   });
   const runRollout = (rolloutID: string, actorID: string) => {
@@ -780,6 +789,10 @@ export function registerMachineAgentUpdates(deps: Dependencies, access: AgentUpd
     deps.auth.requireAdmin(ctx); const input = fields(await ctx.body(), ["confirm"]);
     if (input.confirm !== true) fail(400, "必须明确确认维护计划");
     if(JSON.parse(row(ctx.params.id,ctx.params.updateId).plan_json).force_unknown)human(ctx);
+    if (options.executionGrants?.assert("agent_update", ctx.params.updateId, false, ctx.user.id)) {
+      human(ctx);
+      checkRequestOrigin(ctx.req, deps.externalURL, true);
+    }
     ctx.json(await apply(ctx.params.id, ctx.params.updateId, ctx.user.id, operationSignal()), 202);
   }));
   router.post(prefix + "/:updateId/cancel", access.safe(async ctx => { deps.auth.requireAdmin(ctx); fields(await ctx.body(), []); ctx.json(cancel(ctx.params.id, ctx.params.updateId)); }));
@@ -806,7 +819,7 @@ export function registerMachineAgentUpdates(deps: Dependencies, access: AgentUpd
       "cache-control": "private, no-store", vary: "Authorization", "x-lightmoni-sha256": file.sha256 });
     await pipeline(createReadStream(path), ctx.res, { signal: ctx.signal });
   }), { public: true });
-  const createRollout = async (input: Record<string, any>, actor: string, signal: AbortSignal, automatic: boolean, start: boolean) => {
+  const createRollout = async (input: Record<string, any>, actor: string, signal: AbortSignal, automatic: boolean, start: boolean, bind?: (id: string) => void) => {
     if (!Array.isArray(input.machine_ids) || !input.machine_ids.length || input.machine_ids.length > 20
       || input.machine_ids.some((mid: any) => typeof mid !== "string") || new Set(input.machine_ids).size !== input.machine_ids.length) fail(400, "每批请选择 1–20 台不同主机");
     const target = automatic ? "" : catalog.get(string(input.target_sha256, "target_sha256", 64)).sha256;
@@ -830,6 +843,7 @@ export function registerMachineAgentUpdates(deps: Dependencies, access: AgentUpd
       db.transaction(() => {
         if (start) for (const operation of planned) assertPlan(row(operation.machine_id, operation.id), true);
         saveRollout(rolloutID, planned, actor, target, start, assistantReview);
+        bind?.(rolloutID);
       });
     } catch (error) {
       for (const operation of planned) {
@@ -874,6 +888,7 @@ export function registerMachineAgentUpdates(deps: Dependencies, access: AgentUpd
       db.run("UPDATE agent_update_rollouts SET status='paused',updated_at=? WHERE id=?", at(), rollout.id);
     } else {
       if (rollout.status !== (action === "apply" ? "awaiting_approval" : "paused")) fail(409, "批次状态不允许此操作");
+      options.executionGrants?.assert("agent_rollout", rollout.id, false, ctx.user.id);
       const current = rolloutView(rollout.id);
       if (rollout.assistant_review && input.expected_revision !== current.review_revision) fail(409, "agent_rollout_plan_changed");
       const items = current.items;
@@ -882,6 +897,7 @@ export function registerMachineAgentUpdates(deps: Dependencies, access: AgentUpd
       const approvedAt = at();
       const pinnedFiles = new Map<string,PinnedAgentFile>();
       for (const item of items.filter(item => item.status === "awaiting_approval")) {
+        options.executionGrants?.assert("agent_update", item.update_id, false, ctx.user.id);
         const {plan: reviewed} = assertPlan(row(item.machine_id, item.update_id), true, true, approvedAt);
         for (const file of Object.values(reviewed.files) as PinnedAgentFile[]) pinnedFiles.set(file.sha256, file);
       }
@@ -909,8 +925,8 @@ export function registerMachineAgentUpdates(deps: Dependencies, access: AgentUpd
       : target.sha256 === agent_release.artifact_sha256 ? "current" : "update_available";
     return { agent_release, agent_update: { state, target_sha256: target?.sha256 ?? "", target_version: target?.version ?? "", last_status: last?.status ?? "", last_operation_id: last?.id ?? "" } };
   };
-  return { listReleases: () => catalog.list(), assistantPlan: (machineID, input, actorID, signal) => plan(machineID, input, actorID, signal, "assistant"), assistantGet: (machineID, operationID) => view(row(machineID, operationID)),
-    assistantPlanRollout: (machineIDs: string[], actorID: string, signal: AbortSignal) => createRollout({machine_ids:machineIDs},actorID,signal,true,false), assistantGetRollout: rolloutView,
+  return { listReleases: () => catalog.list(), assistantPlan: (machineID, input, actorID, signal, bind) => plan(machineID, input, actorID, signal, "assistant", false, bind), assistantGet: (machineID, operationID) => view(row(machineID, operationID)),
+    assistantPlanRollout: (machineIDs, actorID, signal, bind) => createRollout({machine_ids:machineIDs},actorID,signal,true,false,bind), assistantGetRollout: rolloutView,
     assistantGroupUpgrades,
     list, pending, assertFree, machineState,
     async close() { controller.abort(); await Promise.allSettled([...running.values(), ...rolloutWorkers.values()]); } };

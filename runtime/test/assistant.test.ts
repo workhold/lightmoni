@@ -5,6 +5,7 @@ import { once } from "node:events";
 import { resolve } from "node:path";
 import { DB } from "../src/shared/sqlite.js";
 import { Router } from "../src/shared/http.js";
+import { Executor } from "../src/server/query.js";
 import { cipher } from "../src/shared/crypto.js";
 import { parseJSON } from "../src/shared/json.js";
 import type { Dependencies } from "../src/shared/types.js";
@@ -144,6 +145,110 @@ async function configure(f: any, cfg: any = config) {
   assert.equal(result.status, 200, result.raw);
   return result.data;
 }
+
+test("SQL drafting rewrites editor SQL with catalog context and records model usage without executing or saving", async t => {
+  const draft = "SELECT $__timeInterval(event_time) AS time, count() AS value FROM log_app WHERE $__timeFilter(event_time) AND service={service:String} GROUP BY time";
+  const current = "SELECT count() FROM log_app WHERE service={service:String}";
+  const f = await fixture(t, {runtime: async (input, _signal, tool, emit) => {
+    assert.deepEqual(input.tools, []);
+    assert.equal(tool, undefined);
+    assert.equal(input.config.max_steps, 1);
+    assert.equal(input.config.model, config.model);
+    const payload = JSON.parse(input.messages[0].content);
+    assert.equal(payload.current_sql, current);
+    assert.equal(payload.instruction, "Group by time");
+    assert.deepEqual(payload.parameter_names, ["service"]);
+    assert.deepEqual(payload.catalog, [
+      {name: "log_app", kind: "log", columns: [{name: "body", type: "String"}]},
+    ]);
+    await emit({type: "event", name: "model.request.started", data: {request_id: "draft", phase: "execute"}});
+    await emit({type: "event", name: "assistant.message", data: {text: "```sql\n" + draft + ";\n```"}});
+    await emit({type: "event", name: "turn.usage", data: {request_id: "draft", status: "succeeded", input_tokens: 42, output_tokens: 8}});
+  }});
+  const executor = new Executor(f.deps.reader, f.deps.cat);
+  f.deps.referencedTables = executor.referencedTables.bind(executor);
+  f.deps.query = async () => assert.fail("SQL drafting must not execute the query");
+  await configure(f);
+  f.user.role = "member";
+  const result = await f.request("/sql-draft", "POST", {
+    editor: "panel", instruction: "Group by time", sql: current, parameter_names: ["service"],
+  });
+  assert.deepEqual([result.status, result.data], [200, {sql: draft}]);
+  assert.deepEqual((await f.request("/sessions")).data.items, []);
+  f.user.role = "admin";
+  const [record] = (await f.request("/usage/details")).data.records;
+  assert.equal(record.source, "sql-draft");
+  assert.equal(record.session_id, "");
+  assert.equal(record.total_tokens, 50);
+  assert.ok(!JSON.stringify(record).includes(current));
+});
+
+test("SQL drafting requires the configured model and rejects unsafe or out-of-scope log drafts", async t => {
+  let calls = 0;
+  let draft = "SELECT * FROM log_app WHERE body LIKE '%error%'";
+  const f = await fixture(t, {runtime: async (input, _signal, _tool, emit) => {
+    calls++;
+    assert.deepEqual(JSON.parse(input.messages[0].content).catalog.map((table: {name: string}) => table.name), ["log_app"]);
+    assert.match(input.system, /retain all log fields/);
+    await emit({type: "event", name: "assistant.message", data: {text: draft}});
+  }});
+  const [logTable] = await f.deps.cat.list();
+  f.deps.cat.list = async () => [logTable, {...logTable, id: "other", name: "log_other"}];
+  const executor = new Executor(f.deps.reader, f.deps.cat);
+  f.deps.referencedTables = executor.referencedTables.bind(executor);
+  const request = {editor: "logs", table_id: "logs", instruction: "Find errors", sql: ""};
+  assert.equal((await f.request("/sql-draft", "POST", request)).data.code, "model_unavailable");
+  await configure(f);
+  for (const table_id of ["", "missing"])
+    assert.equal((await f.request("/sql-draft", "POST", {...request, table_id})).data.code, "log_table_required");
+  assert.equal((await f.request("/sql-draft", "POST", {...request, sql: "x".repeat(40000)})).data.code, "context_limit");
+  assert.equal(calls, 0);
+  assert.deepEqual((await f.request("/sql-draft", "POST", request)).data, {sql: draft});
+  for (draft of [
+    "SELECT * FROM log_other",
+    "SELECT * FROM log_app UNION ALL SELECT * FROM log_other",
+    "SELECT * FROM log_app; SELECT 1",
+    "DROP TABLE log_app",
+    "SELECT * FROM log_app WHERE body='" + config.api_key + "'",
+  ]) {
+    const result = await f.request("/sql-draft", "POST", request);
+    assert.equal(result.status, 422);
+    assert.equal(result.data.code, "invalid_sql_draft");
+    assert.ok(!result.raw.includes(config.api_key));
+  }
+});
+
+test("aborting a SQL draft cancels the model and frees the shared assistant slot", {timeout: 5000}, async t => {
+  const started = Promise.withResolvers<void>(), cancelled = Promise.withResolvers<void>();
+  let calls = 0;
+  const f = await fixture(t, {maxConcurrentTurns: 1, runtime: async (_input, signal, _tool, emit) => {
+    if (++calls === 1) {
+      await emit({type: "event", name: "model.request.started", data: {request_id: "cancelled-draft", phase: "execute"}});
+      started.resolve();
+      await new Promise<void>(resolve => signal.addEventListener("abort", () => resolve(), {once: true}));
+      cancelled.resolve();
+      signal.throwIfAborted();
+    }
+    await emit({type: "event", name: "assistant.message", data: {text: "SELECT 1"}});
+  }});
+  await configure(f);
+  const sid = await session(f);
+  const controller = new AbortController();
+  const payload = {editor: "variable", instruction: "List choices", sql: ""};
+  const result = fetch(f.url + "/api/v1/assistant/sql-draft", {
+    method: "POST", headers: {"content-type": "application/json"}, body: JSON.stringify(payload), signal: controller.signal,
+  });
+  const aborted = assert.rejects(result, {name: "AbortError"});
+  await started.promise;
+  assert.equal((await f.request("/sql-draft", "POST", payload)).status, 429);
+  assert.equal((await f.request("/sessions/" + sid + "/turns", "POST", {text: "Check the catalog"})).status, 429);
+  controller.abort();
+  await aborted;
+  await cancelled.promise;
+  assert.deepEqual((await f.request("/sql-draft", "POST", payload)).data, {sql: "SELECT 1"});
+  const [record] = (await f.request("/usage/details")).data.records;
+  assert.equal(record.status, "cancelled");
+});
 
 test('batch archive moves only the owner’s selected conversations and restores their original content', async t => {
   const f=await fixture(t);

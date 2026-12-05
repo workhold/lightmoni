@@ -1,10 +1,13 @@
 import {useEffect,useState} from 'react';
-import {useLocation,useNavigate} from 'react-router-dom';
+import {Link,Navigate,useLocation,useNavigate,useParams} from 'react-router-dom';
 import {PlusOutlined,ReloadOutlined} from '@ant-design/icons';
 import {Alert,App,Button,Checkbox,Descriptions,Form,Input,InputNumber,Modal,Select,Space,Spin,Table,Tabs,Tag,Typography} from '../shared/ui';
 import {api,post} from '../shared/api';
 import {useI18n} from '../shared/i18n';
 import type {User} from '../shared/types';
+import PlatformPlanProgress from '../features/assistant/PlatformPlanProgress';
+import AlertProposalProgress from '../features/assistant/AlertProposalProgress';
+import '../features/assistant/assistant.css';
 import './mcp-access.css';
 
 interface Grant {id:string;name:string;scopes:string[];host_ids:string[]|null;created_at:string;expires_at:string;revoked_at?:string;used_at?:string;active?:boolean;client_id?:string}
@@ -26,6 +29,12 @@ function scopeLabel(scope:string,t:(zh:string,en:string)=>string){
   'hosts.read':['主机信息','Host information'],'tasks.read':['任务元数据','Task metadata'],'tasks.source.read':['任务脚本源码','Task script source'],'tasks.propose':['创建任务操作提案','Propose task operations'],'proposals.read':['跨领域提案索引','Cross-domain proposal index'],
   'executions.read':['执行记录','Execution records'],'telemetry.catalog.read':['遥测数据目录','Telemetry catalog'],'telemetry.query':['有界只读遥测查询','Bounded read-only telemetry query'],'alerts.read':['告警目录与静默','Alert catalog and silences'],'alerts.detail.read':['告警规则与提案详情','Alert rule and proposal details'],'logs.read':['日志正文与检索','Log content and search'],'traces.read':['Trace 与 Span 详情','Trace and span details'],'deployments.read':['服务与部署只读详情','Service and deployment read details'],'deployments.propose':['创建服务部署提案','Propose service deployments'],'operations.read':['运维资源与执行只读详情','Operations resource and execution read details'],'operations.propose':['创建运维操作提案','Propose operations actions'],'agents.read':['Agent 发行与生命周期回执','Agent release and lifecycle receipts'],'agents.maintain.propose':['创建 Agent 安装提案','Propose Agent installations'],'dashboards.read':['大盘目录与版本','Dashboard catalog and versions'],'dashboards.detail.read':['大盘面板与 SQL 详情','Dashboard panel and SQL details'],'code.workspace.read':['中心受限工作区扫描','Restricted center workspace scan'],'code.workspace.detail.read':['插桩提案与 Diff 详情','Instrumentation proposal and diff details'],'code.workspace.propose':['创建 SDK 插桩提案','Propose SDK instrumentation'],'alerts.incidents.read':['告警事件与值班时间线','Alert incidents and response timeline'],'alerts.notifications.read':['通知投递安全摘要','Notification delivery safe summaries'],'alerts.statistics.read':['值班响应统计','Alert response statistics'],'alerts.propose':['创建告警与静默提案','Propose alert and silence changes'],
 
+  'platform.propose':['跨领域平台变更提案','Platform change proposals'],
+  'dashboards.propose':['新建与编辑大盘提案','Propose dashboard creation and edits'],
+  'deployments.preflight':['执行部署目标只读预检','Run read-only deployment target preflight'],
+  'hosts.operations.read':['主机运维和凭据绑定元数据','Host operations and binding metadata'],
+  'hosts.operations.propose':['主机运维变更提案','Propose host operations'],
+  'hosts.connectivity.probe':['固定主机连接预检','Run fixed host connectivity probes'],
  };
  const value=labels[scope];return value?t(...value):scope;
 }
@@ -59,7 +68,7 @@ export default function McpAccessPage({user}:{user:User}){
  ];
  return <div className="lm-page lm-mcp-page">
 
-  <Alert showIcon type="info" title={t('首期开放查询与操作提案，提案需要在平台审阅后执行。','This release supports queries and operation proposals. Review proposals in the platform before execution.')} description={t('MCP 凭据与 SDK、Agent、SSH 凭据分开；授权不会提升当前账号的权限。','MCP credentials are separate from SDK, Agent, and SSH credentials. Authorization does not elevate your account permissions.')}/>
+  <Alert showIcon type="info" title={t('外部 AI 可以查询数据、准备发布部署和创建大盘。','External AI can query data, prepare deployments, and propose dashboards.')} description={t('外部提案会返回平台审阅链接，由管理员核对目标和变更后确认。','Proposals return a review link for an administrator to verify the targets and confirm the changes.')}/>
   {error&&<Alert showIcon type="error" title={error} action={<Button onClick={()=>void load()}>{t('重试','Retry')}</Button>}/>}
   {actionError&&<Alert showIcon type="error" closable title={actionError} onClose={()=>setActionError('')}/>}
   {loading&&!data?<Spin/>:data&&<>
@@ -97,6 +106,15 @@ export default function McpAccessPage({user}:{user:User}){
     <Form.Item name="redirect_uris" label={t('回调地址（每行一个）','Redirect URIs (one per line)')} extra={t('填写客户端实际使用的 HTTPS 或本机 loopback 回调地址。平台会校验地址与授权请求是否匹配。','Enter HTTPS or local loopback redirect URIs actually used by the client. The platform validates them against authorization requests.')} rules={[{required:true,whitespace:true}]}><Input.TextArea rows={4} autoComplete="off" placeholder="http://127.0.0.1:1455/callback"/></Form.Item>
    </Form>
   </Modal>
+ </div>;
+}
+
+export function McpPlanPage({user, kind='platform'}:{user:User; kind?:'platform'|'alert'}) {
+ const {t}=useI18n(),{id}=useParams<{id:string}>();
+ if(user.role!=='admin'||!id||!/^[A-Za-z0-9_-]{1,128}$/.test(id))return <Navigate to="/mcp-access" replace/>;
+ return <div className="lm-page lm-mcp-page">
+  <div className="lm-content-toolbar"><h1>{t('审阅 MCP 提案','Review MCP proposal')}</h1><Link to="/mcp-access">{t('返回 MCP 接入','Back to MCP access')}</Link></div>
+  <div className="lm-surface">{kind==='alert'?<AlertProposalProgress key={id} reference={id}/>:<PlatformPlanProgress key={id} reference={{id}}/>}</div>
  </div>;
 }
 
