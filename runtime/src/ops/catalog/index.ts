@@ -34,7 +34,10 @@ export function extendedInstallation(
   preview = false,
 ): Input | undefined {
   const def = extendedDefinitions.find((d) => d.template.id === id);
-  if (!def) return;
+  if (def) return buildCatalogDefinition(def, input, preview);
+}
+
+export function buildCatalogDefinition(def: CatalogDefinition, input: Input, preview: boolean): Input {
   const p = parameters(def, input.parameters ?? {}),
     mode = input.deployment_mode ?? "manual";
   if (

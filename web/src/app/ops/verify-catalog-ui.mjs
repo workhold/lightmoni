@@ -74,7 +74,21 @@ try {
       })
       .click();
     const apps = page.locator(".lm-catalog-apps");
-    await expect(apps.getByRole("listitem")).toHaveCount(35);
+    await expect(apps.getByRole("listitem")).toHaveCount(36);
+    await expect(apps.getByRole('listitem', { name: 'Uptime Kuma' })).toBeVisible();
+    await expect(page.getByRole('button', {name: en ? 'Import offline catalog' : '导入离线目录'})).toBeEnabled();
+    await expect(page.getByRole('button', {name: en ? 'Check for updates' : '检查更新'})).toBeDisabled();
+    checks.push(`${language}/${width}: bundled Uptime Kuma and offline import are available with online checks disabled`);
+    if (width === 390) {
+      await page.locator('input[accept=".json,application/json"]').setInputFiles({
+        name: 'bad-catalog.json',
+        mimeType: 'application/json',
+        buffer: Buffer.from('{}'),
+      });
+      await expect(page.getByText(en ? 'This catalog package could not be read.' : '无法读取此目录包。')).toBeVisible();
+      await expect(apps.getByRole('listitem')).toHaveCount(36);
+      checks.push(`${language}/${width}: invalid offline package is acknowledged while the directory stays available`);
+    }
     const categoryLabel = en ? "Application category" : "应用分类";
     const chooseCategory = async (label) => {
       if (width < 760) {
@@ -90,7 +104,7 @@ try {
       ["中间件", "Middleware", 7],
       ["DevOps", "DevOps", 7],
       ["AI 项目", "AI projects", 7],
-      ["工具", "Tools", 2],
+      ["工具", "Tools", 3],
       ["网站与网关", "Web & gateways", 1],
       ["搜索服务", "Search services", 2],
       ["云存储", "Cloud storage", 1],
@@ -114,8 +128,8 @@ try {
             exact: true,
           }),
         ).toBeVisible();
-    await chooseCategory((en ? "Tools" : "工具") + " (2)");
-    await expect(apps.getByRole("listitem")).toHaveCount(2);
+    await chooseCategory((en ? "Tools" : "工具") + " (3)");
+    await expect(apps.getByRole("listitem")).toHaveCount(3);
     await expect(
       apps.getByRole("listitem", { name: "DBX", exact: true }),
     ).toBeVisible();
@@ -182,7 +196,7 @@ try {
           exact: true,
         })
         .click();
-    await chooseCategory((en ? "All" : "全部") + " (35)");
+    await chooseCategory((en ? "All" : "全部") + " (36)");
     const search = page.getByLabel(
       en ? "Search application store" : "搜索应用商店",
       { exact: true },
@@ -265,7 +279,7 @@ try {
       })
       .click();
     await search.fill("");
-    await expect(apps.getByRole("listitem")).toHaveCount(35);
+    await expect(apps.getByRole("listitem")).toHaveCount(36);
     expect(
       await page.evaluate(
         () => document.documentElement.scrollWidth <= innerWidth,

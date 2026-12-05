@@ -11,7 +11,7 @@ import {createInstanceRecoverySchema,recoverReinstalledInstances,recordInstanceR
 import {networkScope} from "../shared/host-network.js";
 import { effectiveAuth } from "../operations/basic-auth.js";
 import { normalizeWebsiteAuth } from "./website-auth.js";
-import { catalogTemplate } from "./catalog.js";
+import { builtinCatalog } from "./catalog.js";
 import { isIP } from "node:net";
 import { domainToASCII } from "node:url";
 import { id } from "../shared/crypto.js";
@@ -590,14 +590,17 @@ export function createClusterWorkloads(
       fail(409, "openresty_already_installed");
     if (previous && previous.role !== role)
       fail(409, "application_role_immutable");
+    const catalog = options.catalog?.() ?? builtinCatalog;
+    const template = source.type === "store" ? catalog.entry(source.template_id)?.template : undefined;
     if (source.type === "store") {
-      const template = catalogTemplate(source.template_id);
-      if ((template.id === "openresty") !== (role === "openresty"))
+      const sameSource = previous?.source?.type === "store" &&
+        previous.source.template_id === source.template_id && previous.source.template_version === source.template_version;
+      if (!template && !sameSource) fail(404, "application_template_not_found");
+      if ((source.template_id === "openresty") !== (role === "openresty"))
         fail(400, "application_template_role_mismatch");
       if (
         source.template_version &&
-        !template.versions.includes(source.template_version) &&
-        !(previous?.source?.type === 'store' && previous.source.template_id === source.template_id && previous.source.template_version === source.template_version)
+        !template?.versions.includes(source.template_version) && !sameSource
       )
         fail(400, "unsupported_template_version");
     }
@@ -724,7 +727,6 @@ export function createClusterWorkloads(
       if(role==='openresty'&&hostPorts&&Object.keys(hostPorts).length)fail(400,'openresty_fixed_host_ports');
       const c = cluster(d.cluster_id),
         targets = list(d.machine_ids ?? [], "machine_ids");
-      const template = source.type === 'store' ? catalogTemplate(source.template_id) : undefined;
       if (template?.deployment_modes && !template.deployment_modes.includes(mode)) fail(400, 'catalog_deployment_mode_unsupported');
       if (template?.architectures) for (const key of targets) {
         const machine = member(c.id, key), arch = agent(machine.agent_id)?.arch;

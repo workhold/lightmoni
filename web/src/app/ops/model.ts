@@ -49,7 +49,17 @@ export type CatalogTemplate = {
  parameters?:{key:string;label:string;label_en?:string;type:string;required?:boolean;default?:unknown;description?:string;description_en?:string;min?:number;max?:number;pattern?:string;format?:string;options?:{value:string;label:string;label_en?:string}[]}[];
  spec?:Spec;
 };
+export type CatalogSync = {
+  revision: number;
+  source: 'bundled' | 'online' | 'imported';
+  online_enabled: boolean;
+  checking: boolean;
+  checked_at?: string;
+  activated_at?: string;
+  error?: string;
+};
 export type Overview = {
+  catalog_sync?: CatalogSync;
   machines?: Machine[];
   resources: Resource[];
   agents: Agent[];

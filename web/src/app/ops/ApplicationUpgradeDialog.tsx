@@ -8,6 +8,7 @@ const messages:Record<string,[string,string]>={
  platform_revision_conflict:['应用配置已变化，请重新检查后升级。','The application changed. Check again before upgrading.'],
  application_template_changed:['商店版本已变化，请重新检查。','The store version changed. Check again.'],
  upgrade_service_topology_changed:['新模板的服务结构已变化，请在配置中手动迁移。','The template service layout changed. Migrate it in configuration.'],
+ application_upgrade_path_unsupported:['当前版本没有已发布的升级路径。','No upgrade path is published for the current version.'],
  application_template_not_found:['商店已移除此模板，请使用应用配置手动更新。','This template was removed from the store. Update the application configuration.'],
  platform_resource_busy:['应用有进行中或结果未知的执行，请先查看安装记录并核对。','An execution is active or unknown. Review installation history first.'],
  image_refresh_agent_upgrade_required:['请先升级部署主机的 Agent，当前执行器不支持强制刷新镜像。','Upgrade the deployment host Agent first. Its executor does not support refreshing images.'],

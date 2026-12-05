@@ -14,6 +14,7 @@ try {
       /\/+$/,
       "",
     ),
+    appstoreOnline: !["0", "false"].includes(process.env.LIGHTMONI_APPSTORE_ONLINE?.toLowerCase() ?? ""),
     publicDir: process.env.LIGHTMONI_PUBLIC_DIR,
     downloadsDir: process.env.LIGHTMONI_DOWNLOADS_DIR,
     trustedProxies: (process.env.LIGHTMONI_TRUSTED_PROXIES ?? "").split(/[\s,]+/).filter(Boolean),

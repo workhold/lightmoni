@@ -1,3 +1,4 @@
+import type { CatalogView } from "./catalog.js";
 import type { ReconciliationRegistry } from "../reconciliation/registry.js";
 import type { Dependencies, Module } from "../shared/types.js";
 import type { AgentJobStore, AgentJobUpdate } from "../server/agent-jobs.js";
@@ -148,4 +149,5 @@ export interface PlatformOptions {
   deps: Dependencies;
   dataDir: string;
   fetch?: typeof fetch;
+  catalog?: () => CatalogView;
 }

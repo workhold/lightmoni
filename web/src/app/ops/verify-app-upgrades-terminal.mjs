@@ -1,6 +1,6 @@
 import {chromium,expect} from '@playwright/test';
 import {spawn} from 'node:child_process';import {once} from 'node:events';import {mkdir,writeFile} from 'node:fs/promises';import {resolve} from 'node:path';import {mediaDirectory} from '../../../../scripts/qa-artifacts.mjs';
-const root=resolve(import.meta.dirname,'../../../..'),out=resolve(root,'specs/094-app-upgrades-terminal/evidence'),media=mediaDirectory(out);await mkdir(out,{recursive:true});
+const root=resolve(import.meta.dirname,'../../../..'),out=resolve(root,process.env.LIGHTMONI_APP_UPGRADE_UI_OUT??'specs/094-app-upgrades-terminal/evidence'),media=mediaDirectory(out);await mkdir(out,{recursive:true});
 const fixture=spawn(process.execPath,['--import','tsx','test/helpers/application-upgrade-ui-server.ts'],{cwd:resolve(root,'runtime'),env:process.env,stdio:['ignore','pipe','pipe']});let diagnostics='';fixture.stderr.on('data',data=>diagnostics+=data);
 const ready=await new Promise((yes,no)=>{let text='';fixture.stdout.on('data',data=>{text+=data;for(const line of text.split('\n'))try{const value=JSON.parse(line);if(value.origin)yes(value)}catch{}});fixture.on('exit',code=>no(Error('fixture exited '+code+' '+diagnostics)));});
 const browser=await chromium.launch({headless:true,channel:'chrome'}),context=await browser.newContext({viewport:{width:1440,height:1000}}),checks=[],errors=[];await context.addCookies([{name:'lm_session',value:'app-fixture-login',url:ready.origin}]);await context.addInitScript(()=>localStorage.setItem('lightmoni.language','zh-CN'));

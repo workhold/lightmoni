@@ -1,4 +1,4 @@
-import { applicationCatalog } from './catalog.js';
+import { applicationImages, builtinCatalog, setApplicationImages } from './catalog.js';
 import { systemApplicationKind } from './system-applications.js';
 import { cleanResult, safeObject, type OperationsPlatformStore } from './store.js';
 import { fail } from '../shared/http.js';
@@ -8,29 +8,46 @@ import { blockingAgentJobSQL } from '../server/agent-job-fence.js';
 import { operationExecutionCapabilities } from '../server/managed-executor-status.js';
 import { hash } from '../shared/crypto.js';
 
-export function applicationImages(spec: Record<string, any>): Record<string, string> {
-  return spec.mode === 'container' ? {app: spec.image} : Object.fromEntries(
-    Object.entries<any>(spec.compose?.services ?? {}).map(([name, service]) => [name, service.image]),
-  );
-}
-export function applicationUpgrade(resource: PlatformResource) {
-  const source = resource.spec.source?.type ?? 'custom', current = applicationImages(resource.spec);
-  const template = source === 'store' ? applicationCatalog.find(t => t.id === resource.spec.source.template_id) : undefined;
-  const target = template ? applicationImages(template.spec) : current;
-  const topology = template && (template.spec.mode !== resource.spec.mode ||
+export function applicationUpgrade(resource: PlatformResource, catalog = builtinCatalog) {
+  const source = resource.spec.source?.type ?? 'custom';
+  const current = applicationImages(resource.spec);
+  const currentVersion = resource.spec.source?.template_version ?? '';
+  const entry = source === 'store' ? catalog.entry(resource.spec.source.template_id) : undefined;
+  const template = entry?.template;
+  const releases = entry?.releases;
+  const installedIndex = releases?.findIndex((release) => release.version === currentVersion) ?? -1;
+  const candidate = releases?.findLast((release, index) => index > installedIndex &&
+    (release.upgrade_from?.includes(currentVersion) ||
+      (installedIndex < 0 && release.version === entry?.builtinVersion)));
+  const targetVersion = candidate?.version ?? template?.version ?? '';
+  const target = candidate?.images ?? (template ? applicationImages(template.spec) : current);
+  const topologyChanged = template && (template.spec.mode !== resource.spec.mode ||
     JSON.stringify(Object.keys(current).sort()) !== JSON.stringify(Object.keys(target).sort()));
-  const blocked = source === 'store' && !template ? 'application_template_not_found' : topology ? 'upgrade_service_topology_changed' : '';
-  return {revision: resource.revision, source, current_version:resource.spec.source?.template_version ?? '',
-    target_version:template?.version ?? '', current_images:current, target_images:target,
-    target_fingerprint:template?hash(JSON.stringify({version:template.version,mode:template.spec.mode,images:target})):undefined,blocked_reason:blocked,
-    available:source === 'store' && !blocked && (resource.spec.source.template_version !== template!.version ||
-      Object.keys(current).some(key => current[key] !== target[key]))};
+  const blocked = source === 'store' && !template ? 'application_template_not_found'
+    : topologyChanged ? 'upgrade_service_topology_changed'
+    : releases && currentVersion !== targetVersion && !candidate ? 'application_upgrade_path_unsupported'
+    : '';
+
+  return {
+    revision: resource.revision, source, current_version: currentVersion,
+    target_version: targetVersion, current_images: current, target_images: target,
+    target_fingerprint: template ? hash(JSON.stringify({version:targetVersion,mode:template.spec.mode,images:target})) : undefined,
+    blocked_reason: blocked,
+    available: source === 'store' && !blocked &&
+      (currentVersion !== targetVersion || Object.keys(current).some((name) => current[name] !== target[name])),
+  };
 }
-export function registerApplicationUpgrades(store: OperationsPlatformStore, workloads: DomainController, safe: (fn: Handler) => Handler) {
+
+export function registerApplicationUpgrades(
+  store: OperationsPlatformStore,
+  workloads: DomainController,
+  safe: (fn: Handler) => Handler,
+  currentCatalog = () => builtinCatalog,
+) {
   const path = '/api/v1/ops/resources/:id/upgrade';
-  store.deps.router.get(path, safe(ctx => ctx.json(applicationUpgrade(store.get(ctx.params.id, 'application')))));
+  store.deps.router.get(path, safe(ctx => ctx.json(applicationUpgrade(store.get(ctx.params.id, 'application'), currentCatalog()))));
   store.deps.router.post(path, safe(async ctx => {
-    const input = safeObject(await ctx.body()), resource = store.get(ctx.params.id, 'application'), preview = applicationUpgrade(resource);
+    const input = safeObject(await ctx.body()), resource = store.get(ctx.params.id, 'application'), preview = applicationUpgrade(resource, currentCatalog());
     if (Object.keys(input).some(k => !['revision','confirmed','target_version','target_fingerprint','images'].includes(k))) fail(400,'invalid_upgrade_parameter');
     if (input.confirmed !== true) fail(400,'platform_confirmation_required');
     if (input.revision !== resource.revision) fail(409,'platform_revision_conflict');
@@ -55,8 +72,7 @@ export function registerApplicationUpgrades(store: OperationsPlatformStore, work
     // Parsed structured state is authoritative; a generated YAML string must not overwrite new images.
     spec.configuration_mode = 'form'; delete spec.configuration_yaml;
     spec.image_pull_policy = 'always';
-    if (spec.mode === 'container') spec.image = images.app;
-    else for (const [name,image] of Object.entries(images)) spec.compose.services[name].image = image;
+    setApplicationImages(spec, images);
     if (preview.source === 'store') spec.source.template_version = preview.target_version;
     const saved = systemApplicationKind(store,resource.id)
       ? store.updateSystemApplication(resource.id,resource.revision,resource.name,spec,ctx.user.id)
