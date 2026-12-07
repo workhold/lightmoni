@@ -21,6 +21,8 @@ import {createApplicationTelemetry} from '../src/ops/application-telemetry.js';
 import {automaticEntry} from '../src/ops/automatic-entry.js';
 import {selfSignedCertificate} from '../src/ops/certificates.js';
 import {desiredJSON} from '../src/shared/desired-state.js';
+import {imageSourcesFor} from '../src/ops/image-sources.js';
+import {imageSourceReference} from '../src/operations/image-sources.js';
 
 test('uninstalled registration retires bindings while retaining history',async t=>{
  const f=await fixture(t),c=f.createCluster(),a=f.app(c);
@@ -1628,6 +1630,94 @@ test('global image source settings have admin CAS and queued payload policy reva
   const job=f.jobs.claim('a',['operations.platform','operations.platform.storage.v2','operations.platform.image-sources.v1']);assert(job);
   assert.equal(f.platform.resolvePayload(job).resource.config.image_sources.rules[0].source,'docker.io');
   await f.req('/image-sources','PUT',{revision:1,rules:[]});assert.throws(()=>f.platform.resolvePayload(job),/image_sources_policy_changed/);
+});
+
+test('ordered repository rules freeze single, batch and global routes for a deployment', async t => {
+  const f = await fixture(t);
+  const direct = { source: ['quay.io', 'index.docker.io'], action: 'direct' };
+  const single = { source: 'private.example.test:5443', target: 'https://single.example.test/images', allow_upstream: true };
+  const batch = { source: ['ghcr.io', 'registry.k8s.io'], target: 'https://batch.example.test/cache', allow_upstream: false };
+  const fallback = { source: '*', target: 'https://mirror.example.test/cache', allow_upstream: false };
+  const shadowed = { source: 'docker.io', target: 'https://hub.example.test', allow_upstream: false };
+  const rules = [direct, single, batch, shadowed, fallback];
+  const save = (revision: number, settings: unknown[]) => f.req('/image-sources', 'PUT', { revision, rules: settings });
+  for (const invalid of [
+    { ...direct, source: ['docker.io', 'registry-1.docker.io'] },
+    { ...direct, source: ['*'] },
+    { ...direct, target: fallback.target },
+    { ...batch, source: ['batch.example.test'] },
+    { ...fallback, target: 'https://mirror.example.test/%2e%2e/cache' },
+  ]) assert.equal((await save(0, [invalid])).status, 400);
+  const saved = await save(0, rules);
+  assert.equal(saved.status, 200, JSON.stringify(saved.body));
+  assert.deepEqual((await f.req('/image-sources')).body.rules, [
+    { ...direct, source: ['quay.io', 'docker.io'] }, single, batch, shadowed, fallback,
+  ]);
+
+  const images = [
+    'alpine:3.23', 'quay.io/team/app:1', 'private.example.test:5443/team/app:1',
+    'ghcr.io/team/app:1', 'registry.k8s.io/team/app:1', 'other.example.test:5443/team/app:1',
+    'mirror.example.test/team/app:1',
+  ];
+  const c = f.createCluster(['ma']);
+  const app = f.app(c, {
+    mode: 'compose', ports: [],
+    compose: { services: Object.fromEntries(images.map((image, index) => [`app${index}`, { image }])) },
+  });
+  const capabilities = ['operations.platform', 'operations.platform.storage.v2', 'operations.platform.image-sources.v1'];
+  f.db.run("UPDATE agents SET heartbeat=? WHERE id='a'", JSON.stringify({ operations_capabilities: capabilities }));
+  const deployed = await f.action(app, 'deploy');
+  assert.equal(deployed.status, 202, JSON.stringify(deployed.body));
+  const job = f.jobs.claim('a', capabilities);
+  assert(job);
+  const config = f.platform.resolvePayload(job).resource.config;
+  const policy = config.image_sources;
+  assert.equal(policy.version, 1);
+  assert.deepEqual(images.map(image => imageSourceReference(image, policy.rules)?.mapped), [
+    undefined, undefined, 'single.example.test/images/team/app:1',
+    'batch.example.test/cache/ghcr.io/team/app:1', 'batch.example.test/cache/registry.k8s.io/team/app:1',
+    'mirror.example.test/cache/other.example.test__5443/team/app:1', undefined,
+  ]);
+  assert.deepEqual(policy.rules.map((rule: any) => rule.allow_upstream), [true, false, false, false]);
+  assert.equal(imageSourcesFor(f.store, { task: 'gateway.apply' }), undefined);
+
+  assert.equal((await save(1, [fallback, ...rules.slice(0, -1)])).status, 200);
+  assert.throws(() => f.platform.resolvePayload(job), /image_sources_policy_changed/);
+  const reordered = imageSourcesFor(f.store, config);
+  assert(reordered);
+  assert.equal(imageSourceReference(images[0], reordered.rules)?.mapped,
+    'mirror.example.test/cache/docker.io/library/alpine:3.23');
+  assert.equal(imageSourceReference(images[1], reordered.rules)?.mapped,
+    'mirror.example.test/cache/quay.io/team/app:1');
+  assert.deepEqual(imageSourcesFor(f.store, { task: 'gateway.apply' })?.rules, [
+    { source: 'docker.io', target: 'https://mirror.example.test/cache/docker.io', allow_upstream: false },
+  ]);
+});
+
+test('global proxies use the v2 execution capability when a Compose job needs more than 20 sources', async t => {
+  const f = await fixture(t);
+  const fallback = { source: '*', target: 'https://mirror.example.test', allow_upstream: false };
+  assert.equal((await f.req('/image-sources', 'PUT', { revision: 0, rules: [fallback] })).status, 200);
+  const app = f.app(f.createCluster(['ma']), {
+    mode: 'compose', ports: [], cpu: 0.02, memory_mb: 32,
+    compose: { services: Object.fromEntries(Array.from({ length: 50 }, (_, index) => [
+      `app${index}`, { image: `registry-${index}.example.test/team/app:1` },
+    ])) },
+  });
+  const old = ['operations.platform', 'operations.platform.storage.v2', 'operations.platform.image-sources.v1'];
+  const current = [...old, 'operations.platform.image-sources.v2'];
+  f.db.run("UPDATE agents SET heartbeat=? WHERE id='a'", JSON.stringify({ operations_capabilities: old }));
+  const outdated = await f.action(app, 'deploy');
+  assert.match(JSON.stringify(outdated.body), /image_sources_agent_upgrade_required/);
+  f.db.run("UPDATE agents SET heartbeat=? WHERE id='a'", JSON.stringify({ operations_capabilities: current }));
+  const deployed = await f.action(app, 'deploy');
+  assert.equal(deployed.status, 202, JSON.stringify(deployed.body));
+  assert.equal(f.jobs.claim('a', old), null);
+  const job = f.jobs.claim('a', current);
+  assert(job);
+  const policy = f.platform.resolvePayload(job).resource.config.image_sources;
+  assert.equal(policy.version, 2);
+  assert.equal(policy.rules.length, 50);
 });
 
 test('persistent mounts require review after reinstallation even if stateful was not selected',async t=>{

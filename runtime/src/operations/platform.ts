@@ -5,7 +5,7 @@ import { desiredHash, desiredJSON } from "../shared/desired-state.js";
 import {inspectRecoveryReview} from './instance-recovery-review.js';
 import {workloadContainersReady as ready} from './workload-readiness.js';
 import {cachePolicy} from './image-cache.js';
-import {imageSourcePolicy,preparePlatformImages} from './image-sources.js';
+import {imageSourcePolicy,MAX_COMPOSE_SERVICES,preparePlatformImages} from './image-sources.js';
 import {
   lstat,
   readFile,
@@ -219,7 +219,7 @@ export function normalizeApplication(value: unknown): OperationConfig {
     }
     doc = object(doc, "compose");
     const services = object(doc.services, "compose_services");
-    if (!Object.keys(services).length || Object.keys(services).length > 50)
+    if (!Object.keys(services).length || Object.keys(services).length > MAX_COMPOSE_SERVICES)
       reject("INVALID_COMPOSE_SERVICES");
     // All local files must be supplied as managed mounts; centre/Agent ambient files are never read by Compose.
     if (doc.include || doc.name)

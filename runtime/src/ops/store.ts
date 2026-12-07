@@ -5,6 +5,7 @@ import type { ReconciliationRegistry } from "../reconciliation/registry.js";
 import { operationExecutionCapabilities } from "../server/managed-executor-status.js";
 import { blockingAgentJobSQL } from '../server/agent-job-fence.js';
 import {oneShotServices} from '../operations/workload-readiness.js';
+import {imageSourceCapability} from '../operations/image-sources.js';
 import {createImageSourcesSchema,imageSourcesFor,validateImageSourcesPayload} from './image-sources.js';
 import {validateInstanceRecoveryPayload} from './instance-recovery.js';
 import { applicationLogo } from './application-logos.js';
@@ -543,13 +544,13 @@ export class OperationsPlatformStore implements PlatformStore {
           .split(".")
           .at(-1)!;
       const sourcePolicy=imageSourcesFor(this,config);
+      const sourceCapability=sourcePolicy && imageSourceCapability(sourcePolicy.version);
       const authorizations=registryAuthorizations(this,config);
       if(authorizations&&!operationExecutionCapabilities(this.deps,agentID).includes('operations.platform.registry-auth.v1'))fail(409,'registry_auth_agent_upgrade_required');
       if(config.refresh_images===true&&!operationExecutionCapabilities(this.deps,agentID).includes('operations.platform.image-refresh.v1'))fail(409,'image_refresh_agent_upgrade_required');
-      if(sourcePolicy) {
-        let capabilities:unknown;
-        capabilities=operationExecutionCapabilities(this.deps,agentID);
-        if(!Array.isArray(capabilities)||!capabilities.includes('operations.platform.image-sources.v1'))fail(409,'image_sources_agent_upgrade_required');
+      if(sourceCapability) {
+        const capabilities=operationExecutionCapabilities(this.deps,agentID);
+        if(!Array.isArray(capabilities)||!capabilities.includes(sourceCapability))fail(409,'image_sources_agent_upgrade_required');
       }
       const payload: OperationPayload = {
         version: 1,
@@ -593,7 +594,7 @@ export class OperationsPlatformStore implements PlatformStore {
           ...(config.image_cache ? ["operations.platform.image-cache.v1"] : []),
           ...(config.refresh_images === true ? ['operations.platform.image-refresh.v1'] : []),
           ...(config.reconciliation_hash ? ['operations.platform.reconciliation.v1'] : []),
-          ...(payload.resource.config.image_sources ? ["operations.platform.image-sources.v1"] : []),
+          ...(sourceCapability ? [sourceCapability] : []),
           ...(config.task === 'instance.recovery.inspect' ? ['operations.platform.instance-recovery.v1'] : []),
           ...(oneShotServices(config.application?.compose?.services).length ? ["operations.platform.oneshot.v1"] : []),
         ],
@@ -879,7 +880,9 @@ export class OperationsPlatformStore implements PlatformStore {
         !this.deps.db.get('SELECT id FROM managed_machines WHERE id=? AND agent_id=?',desired.machine_id,job.agent_id))fail(403,'reconciliation_generation_changed');
     }
     validateRegistryPayload(this,payload.resource.config,job.agent_id,current.id);
-    validateImageSourcesPayload(this,payload.resource.config);
+    const sourcePolicy=validateImageSourcesPayload(this,config);
+    if(sourcePolicy && !job.capabilities.includes(imageSourceCapability(sourcePolicy.version)))
+      fail(409,'image_sources_agent_upgrade_required');
     validateRegistryAuthorizations(this,payload.resource.config);
     validateInstanceRecoveryPayload(this,payload.resource.config,job.agent_id);
     this.definition(current.kind).validatePayload?.(

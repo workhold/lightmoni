@@ -14,10 +14,14 @@ export interface ImageSourceRule {
   allow_upstream: boolean;
 }
 export interface ImageSourcePolicy {
-  version: 1;
+  version: 1 | 2;
   revision: number;
   rules: ImageSourceRule[];
 }
+export const MAX_IMAGE_SOURCE_RULES = 20;
+export const MAX_COMPOSE_SERVICES = 50;
+export const imageSourceCapability = (version: ImageSourcePolicy["version"]) =>
+  `operations.platform.image-sources.v${version}`;
 const reject = (code = "INVALID_IMAGE_SOURCES"): never => {
   throw new OperationRejectedError(code);
 };
@@ -27,7 +31,7 @@ const hub = (host: string) =>
   ["docker.io", "index.docker.io", "registry-1.docker.io"].includes(host)
     ? "docker.io"
     : host;
-function registry(raw: unknown): string {
+export function imageSourceRegistry(raw: unknown): string {
   if (
     typeof raw !== "string" ||
     raw.length > 253 ||
@@ -45,8 +49,32 @@ function registry(raw: unknown): string {
   if (u.port && (+u.port < 1 || +u.port > 65535)) return reject();
   return hub(u.host);
 }
-export function imageSourceRules(raw: unknown): ImageSourceRule[] {
-  if (!Array.isArray(raw) || raw.length > 20) return reject();
+export function imageProxyTarget(raw: unknown) {
+  if (
+    typeof raw !== "string" ||
+    raw.length > 512 ||
+    !/^https:\/\/[^/]/.test(raw) ||
+    /[\s\\?#@%]/.test(raw) ||
+    /(?:^|\/)\.{1,2}(?:\/|$)/.test(raw.slice(8))
+  ) return reject();
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    return reject();
+  }
+  const path = url.pathname.replace(/\/$/, "").slice(1);
+  if (path && !repository.test(path)) return reject();
+  return {
+    registry: imageSourceRegistry(url.host),
+    target: url.origin + (path ? "/" + path : ""),
+  };
+}
+export function imageSourceRules(
+  raw: unknown,
+  limit = MAX_IMAGE_SOURCE_RULES,
+): ImageSourceRule[] {
+  if (!Array.isArray(raw) || raw.length > limit) return reject();
   const seen = new Set<string>();
   return raw.map((r) => {
     if (
@@ -58,34 +86,13 @@ export function imageSourceRules(raw: unknown): ImageSourceRule[] {
       typeof r.allow_upstream !== "boolean"
     )
       return reject();
-    const source = registry(r.source);
-    if (
-      typeof r.target !== "string" ||
-      r.target.length > 512 ||
-      !/^https:\/\//.test(r.target) ||
-      /[\s\\?#]/.test(r.target)
-    )
-      return reject();
-    let u: URL;
-    try {
-      u = new URL(r.target);
-    } catch {
-      return reject();
-    }
-    const path = u.pathname.replace(/\/$/, "").slice(1);
-    if (
-      u.username ||
-      u.password ||
-      (path && !repository.test(path)) ||
-      /(?:^|\/)\.{1,2}(?:\/|$)/.test(r.target.slice(8))
-    )
-      return reject();
-    registry(u.host);
-    if (hub(u.host) === source || seen.has(source)) return reject();
+    const source = imageSourceRegistry(r.source);
+    const proxy = imageProxyTarget(r.target);
+    if (proxy.registry === source || seen.has(source)) return reject();
     seen.add(source);
     return {
       source,
-      target: u.origin + (path ? "/" + path : ""),
+      target: proxy.target,
       allow_upstream: r.allow_upstream,
     };
   });
@@ -93,19 +100,18 @@ export function imageSourceRules(raw: unknown): ImageSourceRule[] {
 export function imageSourcePolicy(raw: any): ImageSourcePolicy {
   if (
     !raw ||
-    raw.version !== 1 ||
+    (raw.version !== 1 && raw.version !== 2) ||
     !Number.isSafeInteger(raw.revision) ||
     raw.revision < 0
   )
     return reject();
   return {
-    version: 1,
+    version: raw.version,
     revision: raw.revision,
-    rules: imageSourceRules(raw.rules),
+    rules: imageSourceRules(raw.rules, raw.version === 2 ? MAX_COMPOSE_SERVICES : MAX_IMAGE_SOURCE_RULES),
   };
 }
-/** Parse once, match the exact registry, and preserve tag/digest. Never perform string replacement. */
-export function imageSourceReference(image: string, rules: ImageSourceRule[]) {
+export function parseImageSourceReference(image: string) {
   if (typeof image !== "string" || image.length > 512 || /[\s\\?#]/.test(image))
     return reject("INVALID_IMAGE_REFERENCE");
   if (/^sha256:[a-f0-9]{64}$/.test(image)) return;
@@ -130,15 +136,21 @@ export function imageSourceReference(image: string, rules: ImageSourceRule[]) {
     explicit =
       name.includes("/") &&
       (first.includes(".") || first.includes(":") || first === "localhost");
-  const source = explicit ? registry(first) : "docker.io";
+  const source = explicit ? imageSourceRegistry(first) : "docker.io";
   let repo = explicit ? name.slice(first.length + 1) : name;
   if (!repository.test(repo)) return reject("INVALID_IMAGE_REFERENCE");
   if (source === "docker.io" && !repo.includes("/")) repo = "library/" + repo;
-  const rule = rules.find((r) => r.source === source);
+  return { source, repo, suffix };
+}
+
+export function imageSourceReference(image: string, rules: ImageSourceRule[]) {
+  const reference = parseImageSourceReference(image);
+  if (!reference) return;
+  const rule = rules.find((r) => r.source === reference.source);
   return rule
     ? {
         rule,
-        mapped: rule.target.slice("https://".length) + "/" + repo + suffix,
+        mapped: rule.target.slice("https://".length) + "/" + reference.repo + reference.suffix,
       }
     : undefined;
 }

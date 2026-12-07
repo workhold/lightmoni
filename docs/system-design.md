@@ -1971,7 +1971,7 @@ flowchart LR
 
 SDD071的旧授Docker组/低端口方案已被替代。网站/证书/Compose等后续profile须单独审计并接入逐步骤许可，不能直接把旧executeOperation放入root进程。
 
-## 75. Agent 重装收尾与按来源镜像代理（SDD 075，功能分支待合入）
+## 75. Agent 重装收尾与按来源镜像代理（SDD 075、249）
 
 ### 75.1 身份清理与业务数据保留
 
@@ -1985,13 +1985,15 @@ SDD071的旧授Docker组/低端口方案已被替代。网站/证书/Compose等�
 
 ### 75.3 全局按来源规则
 
-管理员从“运维工具 → 镜像源”独立页面（/image-sources）配置全局镜像来源代理；私有镜像管理仅负责系统仓库、集群缓存与对外发布。ops_image_sources 单例持久保存 revision、规则、操作者和时间；管理员 GET/PUT /ops/image-sources，保存使用 revision CAS。规则 source 精确匹配 registry host[:port]，Hub 别名归一 docker.io；target 仅 HTTPS 仓库及可选 repository 前缀，拒绝凭据、查询、片段、重复来源和自身映射。每条 allow_upstream 默认关闭，代理失败时仅明确开启才回原源。没有规则的来源保持原流程，不递归代理。此首版为全局规则，不实现第59.5节的层级继承、daemon HTTP(S)_PROXY、CA 或新增认证管理。
+管理员从「镜像与仓库 → 凭据与来源代理」配置全局有序规则，旧 `/image-sources` 入口重定向到该标签。`ops_image_sources` 单例保存修订版本、按优先级排列的规则、操作者和时间。管理员通过 `GET/PUT /api/v1/ops/image-sources` 读取和保存，写入比较修订版本。旧单来源代理对象仍可直接读取。每条规则匹配一个仓库、一组仓库或全部来源，仓库按 `host[:port]` 精确匹配，Hub 别名归一为 `docker.io`。首条命中决定使用代理或直连，管理员通过上移和下移调整优先级。直连或无匹配时沿用原镜像来源。
 
-apply 作业冻结命中的规则及 revision；新 operations.platform.image-sources.v1 能力通过认证心跳和领取能力双重约束，旧 Agent 明确报需升级。领取时重算策略，拒绝旧规则；规则变化不使已领取的批准快照自动扩大范围。保存配置不重启 Docker 或既有业务，后续显式部署/重试采用新规则。
+代理使用 HTTPS 仓库及可选 repository 前缀，地址禁止凭据、查询和片段。单来源保留现有前缀。批量和全部来源在前缀后追加规范化来源仓库路径段，非默认端口用 `__` 分隔。指向自身的显式代理无效，全部来源规则匹配到代理仓库时视为直连。代理失败仅当该条规则打开 `allow_upstream` 时回原仓库。
+
+中心按 apply 作业的原镜像引用求值，冻结命中的精确代理规则和修订版本。1–20 个有效代理来源继续使用 `operations.platform.image-sources.v1`，21–50 个使用 `operations.platform.image-sources.v2`，由认证执行能力和领取能力共同约束。仅直连的作业沿用既有载荷。领取时重算策略并拒绝已过时的快照，已开始作业使用领取时冻结的规则。保存配置仅更新后续部署和重试的策略。契约与验收见 `specs/249-registry-proxy-rules/`。
 
 ### 75.4 统一镜像准备与启动
 
-普通容器、Compose、系统 Registry 引导与 OpenResty 共用准备器：本机可核验镜像→既有授权集群缓存→命中来源的代理→仅明确允许时由原流程回源。严格缓存禁止回源仍优先阻断，不能通过新代理绕过。代理采用 Docker image pull 的 host/prefix/repository:tag 或 @sha256 引用，来源认证不复制到代理；目标认证由目标机器既有 Docker 配置按目标仓库独立处理，中心不接收秘密。Docker 校验传输与 digest，准备器核对本机平台、RepoDigest 与 image ID；可变 tag 仅表示管理员信任代理返回，不声称与不可达原源同 tag 一致。
+普通容器、Compose、系统 Registry 引导与 OpenResty 共用准备器，先尝试本机可核验镜像与授权集群缓存。严格缓存禁止回源时在缓存步骤停止。随后使用命中的来源代理或直连路径，显式授权的私有镜像进入既有凭据拉取流程。代理采用 `docker image pull` 拉取编译后的 `host/prefix/repository:tag` 或 `@sha256` 引用，目标认证由目标机器按该仓库独立处理。Docker 校验传输和 digest，准备器核对本机平台、RepoDigest 与 image ID。可变 tag 对应受信代理返回的内容。
 
 准备成功后 Compose 使用实际 image ID 和 pull_policy=never；OpenResty nginx 预检与容器启动共用同一实际 ID 并禁用隐式拉取，原始来源和网站配置仍用于版本摘要。回执记录来源、固定 ID 和静态失败原因；默认空规则维持旧行为。新增准备镜像阶段，以及 Docker Hub Client.Timeout/awaiting headers 的网络诊断，不暴露 stderr。真实验收使用独立 Docker-in-Docker 引擎核对代理 digest 拉取、同 ID 网关启动、停止容器阻塞与删除后空清单；不等同生产中心/Agent 已升级。
 
@@ -2003,14 +2005,15 @@ flowchart TB
   empty -->|是| release[原事务退休旧行 / 释放占用 / 留审计]
   empty -->|否| hold[保留容器与数据 / 展示阻塞]
   release --> deploy[既有托管期望 / 手动重部署]
-  rules[管理员 / 来源代理规则 CAS] --> lease[冻结规则 / 新能力 / 领取重验]
+  rules[管理员 / 有序来源规则和修订版本] --> resolve[中心 / 首条命中与精确映射]
+  resolve --> lease[冻结规则 / 能力校验 / 领取重验]
   deploy --> lease
-  lease --> prepare[本机 / 集群缓存 / 指定来源代理]
+  lease --> prepare[本机 / 集群缓存 / 来源代理或直连]
   prepare --> pinned[平台与 digest 核验 / 固定 image ID]
   pinned --> start[Compose / Registry / OpenResty 预检与启动]
 ```
 
-契约、实施与验收见 `specs/075-agent-reinstall-image-sources/`。本节与 Doca 设计基线的 SDD075 章节在同一 PR 同步；原生图块保留并回读新增章节与连线。
+重装收尾与初版镜像准备的契约、验收和历史同步记录见 `specs/075-agent-reinstall-image-sources/`。
 
 ## 78. 内外网服务地址候选与人工修正（SDD 078）
 

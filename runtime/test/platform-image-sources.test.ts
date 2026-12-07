@@ -4,6 +4,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import {
+  imageSourcePolicy,
   imageSourceRules,
   imageSourceReference,
   preparePlatformImages,
@@ -79,6 +80,18 @@ test("source proxies match complete canonical registries, preserve tags/digests,
   assert.throws(() =>
     imageSourceRules([{ ...rules[0], source: "docker.io/evil" }]),
   );
+});
+test("the expanded agent policy validates up to 50 exact sources without widening v1", () => {
+  const expanded = Array.from({ length: 50 }, (_, index) => ({
+    source: `registry-${index}.example.test`,
+    target: `https://mirror.example.test/registry-${index}.example.test`,
+    allow_upstream: false,
+  }));
+  assert.throws(() => imageSourcePolicy({ version: 1, revision: 3, rules: expanded }));
+  assert.deepEqual(imageSourcePolicy({ version: 2, revision: 3, rules: expanded }).rules, expanded);
+  assert.equal(imageSourceReference("registry-49.example.test/team/app:1", expanded)?.mapped,
+    "mirror.example.test/registry-49.example.test/team/app:1");
+  assert.throws(() => imageSourcePolicy({ version: 2, revision: 3, rules: [...expanded, rules[0]] }));
 });
 test("proxy preparation uses fixed verified IDs, honors platform/digest, and never retags or forwards credentials", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "lm-proxy-"));
