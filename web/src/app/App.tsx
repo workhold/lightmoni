@@ -1,5 +1,3 @@
-import ApplicationMonitoring from "./ApplicationMonitoring";
-import WebsiteMonitoring from './WebsiteMonitoring';
 import {MonitoringScope,type PublishedScope} from '../shared/monitoring-context';
 import {lazy,Suspense,useEffect,useMemo,useState} from 'react';
 import {Link,Navigate,Route,Routes,useLocation,useNavigate,useParams} from 'react-router-dom';
@@ -7,17 +5,21 @@ import {MessageOutlined,MenuFoldOutlined,MenuUnfoldOutlined} from '@ant-design/i
 import {Button,Drawer,Spin,Tooltip} from '../shared/ui';
 import {api} from '../shared/api';
 import type {User} from '../shared/types';
-import {LoginPage,OverviewPage,DataPage} from './CorePages';
-import PersonalSettings from './PersonalSettings';
+import {LoginPage,OverviewPage} from './CorePages';
+import {LazyLoadBoundary,LazyLoadFailure} from '../shared/LazyLoadBoundary';
 import {useI18n} from '../shared/i18n';
 import WorkspaceHeader from './WorkspaceHeader';
 import {navigationLinks} from './navigation';
 import SidebarNavigation from './SidebarNavigation';
 import {loginDestination,useDefaultHomepage} from './default-homepage';
 import BrandMark from './BrandMark';
-import {loadAdminPage,loadAssistantPage,loadBackupTools,loadConnectionCredentialsPage,loadDashboardPage,loadHostMonitoring,loadHostsNodesPage,loadImageManagementPage,loadLogExplorePage,loadMcpAccessPage,loadOperationsPage,loadSystemMonitoring,loadTracePage,loadAlertsPage,loadDataManagementPage,schedulePreloadAllRoutes} from './route-preload';
+import {loadAdminPage,loadAssistantPage,loadBackupTools,loadConnectionCredentialsPage,loadDashboardPage,loadHostMonitoring,loadHostsNodesPage,loadImageManagementPage,loadLogExplorePage,loadMcpAccessPage,loadOperationsPage,loadSystemMonitoring,loadTracePage,loadAlertsPage,loadDataManagementPage,loadDataPage,loadPersonalSettings,loadApplicationMonitoring,loadWebsiteMonitoring} from './route-preload';
 import {clearOpsOverviewCache} from './ops-overview-cache';
 import './navigation.css';
+const ApplicationMonitoring=lazy(loadApplicationMonitoring);
+const WebsiteMonitoring=lazy(loadWebsiteMonitoring);
+const DataPage=lazy(loadDataPage);
+const PersonalSettings=lazy(loadPersonalSettings);
 const McpAccessPage=lazy(loadMcpAccessPage);
 const McpAuthorizationPage=lazy(()=>loadMcpAccessPage().then(module=>({default:module.McpAuthorizationPage})));
 const McpPlanPage=lazy(()=>loadMcpAccessPage().then(module=>({default:module.McpPlanPage})));
@@ -63,7 +65,6 @@ export default function Root(){
  function toggleNavigation(){setNavCollapsed(value=>{try{localStorage.setItem('lightmoni.nav.collapsed',String(!value))}catch{}return !value})}
  useEffect(()=>{if(location.pathname==='/settings')setAssistant(false)},[location.pathname]);
  useEffect(()=>{let alive=true;api<User>('/auth/me').then(u=>{if(alive)setUser(u)}).catch(()=>{if(alive)setUser(null)}).finally(()=>{if(alive)setLoading(false)});return()=>{alive=false}},[]);
- useEffect(()=>{if(!user)return;return schedulePreloadAllRoutes()},[user]);
  if(loading)return <div className="lm-loading"><Spin size="large"/></div>;
  if(!user)return <LoginPage onLogin={u=>{setUser(u);navigate(loginDestination(u,location.pathname,location.search),{replace:true})}}/>;
  return <MonitoringScope.Provider value={{publish:setPublishedScope}}><div className={`lm-shell ${navCollapsed?'is-nav-collapsed':'is-nav-expanded'} ${/^\/dashboards\/[^/]+\/panels\//.test(location.pathname)?'is-panel-standalone':''}`}>
@@ -72,7 +73,7 @@ export default function Root(){
    <SidebarNavigation pathname={location.pathname} role={user.role} collapsed={navCollapsed}/>
    <Button className="lm-nav-collapse" type="text" aria-label={navCollapsed?t('展开导航','Expand navigation'):t('收起导航','Collapse navigation')} title={navCollapsed?t('展开导航','Expand navigation'):t('收起导航','Collapse navigation')} icon={navCollapsed?<MenuUnfoldOutlined/>:<MenuFoldOutlined/>} onClick={toggleNavigation}>{!navCollapsed&&t('收起导航','Collapse navigation')}</Button>
   </aside>
-  <main className="lm-main"><WorkspaceHeader user={user} title={currentPage} onLoggedOut={()=>{clearOpsOverviewCache();setUser(null)}}/><div className="lm-route-content"><Suspense fallback={<div className="lm-page"><Spin/></div>}><Routes>
+  <main className="lm-main"><WorkspaceHeader user={user} title={currentPage} onLoggedOut={()=>{clearOpsOverviewCache();setUser(null)}}/><div className="lm-route-content"><LazyLoadBoundary resetKey={location.pathname} fallback={<LazyLoadFailure/>}><Suspense fallback={<div className="lm-page"><Spin/></div>}><Routes>
     <Route path="/" element={<Navigate to={homepage} replace/>}/>
     <Route path="/overview" element={<OverviewPage/>}/>
     <Route path="/data" element={<DataPage user={user}/>}/>
@@ -108,7 +109,7 @@ export default function Root(){
     <Route path="/alerts/*" element={<AlertsPage/>}/>
     <Route path="/login" element={<Navigate to={homepage} replace/>}/>
     <Route path="*" element={<Navigate to={homepage} replace/>}/>
-   </Routes></Suspense></div></main>
+   </Routes></Suspense></LazyLoadBoundary></div></main>
   {location.pathname!=='/assistant'&&location.pathname!=='/mcp/authorize'&&<Tooltip title={t('AI 助手 · 分析当前页面','AI assistant · Analyze this page')} placement="left"><Button className="lm-assistant-launcher" type="primary" shape="circle" size="large" icon={<MessageOutlined/>} aria-label={t('打开 AI 助手','Open AI assistant')} aria-expanded={assistant} onClick={()=>setAssistant(true)}/></Tooltip>}
-  <Drawer title={t('AI 助手','AI assistant')} size="large" open={assistant} onClose={()=>setAssistant(false)} destroyOnHidden><Suspense fallback={<Spin/>}><AssistantPanel compact initialContext={currentContext}/></Suspense></Drawer></div></MonitoringScope.Provider>;
+  <Drawer title={t('AI 助手','AI assistant')} size="large" open={assistant} onClose={()=>setAssistant(false)} destroyOnHidden><LazyLoadBoundary fallback={<LazyLoadFailure onClose={()=>setAssistant(false)}/>}><Suspense fallback={<Spin/>}><AssistantPanel compact initialContext={currentContext}/></Suspense></LazyLoadBoundary></Drawer></div></MonitoringScope.Provider>;
 }

@@ -6,7 +6,7 @@ import {resolve,extname} from 'node:path';
 // Built assets and intercepted API responses only; no remote host is contacted.
 const root=resolve(import.meta.dirname,'../../..');
 const bundle=resolve(root,'runtime/public');
-const evidence=resolve(root,'specs/132-host-dialog-lazy/evidence');
+const evidence=process.env.LIGHTMONI_QA_OUTPUT??resolve(root,'specs/132-host-dialog-lazy/evidence');
 const server=createServer(async(request,response)=>{
  try{
   const path=decodeURIComponent(new URL(request.url,'http://fixture').pathname);
@@ -51,7 +51,7 @@ const fixtureAPI=recorded=>async route=>{
 await page.route('**/api/v1/**',fixtureAPI(calls));
 const hasAsset=(list,pattern)=>list.some(path=>pattern.test(path));
 const assetBytes=async list=>(await Promise.all(list.map(async path=>(await stat(resolve(bundle,'.'+path))).size))).reduce((sum,size)=>sum+size,0);
-const deferred=/\/(?:HostFilesDialog|HostContainersDialog|MachineTerminalDialog|CodeEditor|bracketMatching)-[^/]+\.(?:js|css)$/;
+const deferred=/\/(?:HostFilesDialog|HostContainersDialog|MachineTerminalDialog|CodeEditor|monaco)-[^/]+\.(?:js|css)$/;
 let report;
 try{
  await page.goto(origin+'/machines');
@@ -77,7 +77,7 @@ try{
  await expect.poll(()=>calls.filter(call=>call.path==='/api/v1/ops/inventory').length).toBe(1);
  const containerAssets=[...assets];
  expect(hasAsset(containerAssets,/\/HostContainersDialog-[^/]+\.js$/)).toBe(true);
- expect(hasAsset(containerAssets,/\/(?:CodeEditor|bracketMatching)-[^/]+\.(?:js|css)$/)).toBe(false);
+ expect(hasAsset(containerAssets,/\/(?:CodeEditor|monaco)-[^/]+\.(?:js|css)$/)).toBe(false);
  await containers.locator('.ant-modal-close').click();
  await expect(containers).toHaveCount(0);
 
@@ -99,7 +99,7 @@ try{
  await expect(dialog.getByRole('button',{name:'readme.txt',exact:true})).toBeVisible();
  const directoryAssets=[...assets];
  expect(hasAsset(directoryAssets,/\/HostFilesDialog-[^/]+\.js$/)).toBe(true);
- expect(hasAsset(directoryAssets,/\/(?:CodeEditor|bracketMatching)-[^/]+\.(?:js|css)$/)).toBe(false);
+ expect(hasAsset(directoryAssets,/\/(?:CodeEditor|monaco)-[^/]+\.(?:js|css)$/)).toBe(false);
  const opens=calls.filter(call=>call.path===`/api/v1/machines/${machine.id}/file-session`&&call.method==='POST');
  expect(opens).toHaveLength(1);
  expect(opens[0].body).toEqual({credential_id:credential.id,initial_path:'/'});
@@ -109,7 +109,7 @@ try{
  await expect(dialog.locator('.monaco-editor')).toBeVisible();
  const editorAssets=[...assets];
  expect(hasAsset(editorAssets,/\/CodeEditor-[^/]+\.js$/)).toBe(true);
- expect(hasAsset(editorAssets,/\/bracketMatching-[^/]+\.js$/)).toBe(true);
+ expect(hasAsset(editorAssets,/\/monaco-[^/]+\.js$/)).toBe(true);
  await dialog.locator('.ant-modal-close').click();
  await expect(dialog).toHaveCount(0);
  await expect.poll(()=>calls.filter(call=>call.path===`/api/v1/machines/${machine.id}/file-session`&&call.method==='DELETE').length).toBe(1);

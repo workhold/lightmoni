@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { brotliCompressSync, gzipSync } from "node:zlib";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createApp } from "../src/server/app.js";
@@ -65,4 +66,40 @@ test("static responses distinguish HTML, versioned assets, and missing assets", 
         assert.match(response.headers.get("content-type") ?? "", /^text\/html/, `${method} ${path}`);
     }
   }
+
+  const worker = "/assets/pdf.worker.min-9876_Xyz.mjs";
+  const source = "export const ready = true;\n".repeat(100);
+  const br = brotliCompressSync(source), gzip = gzipSync(source);
+  writeFileSync(join(publicDir, worker), source);
+  writeFileSync(join(publicDir, worker + ".br"), br);
+  writeFileSync(join(publicDir, worker + ".gz"), gzip);
+  for (const [accept, encoding, size] of [
+    ["gzip, br", "br", br.length],
+    ["br;q=0.3, GZip", "gzip", gzip.length],
+    ["br;q=0, *", "gzip", gzip.length],
+    ["br, gzip;q=0.2, identity;q=0.5", "br", br.length],
+    ["identity, gzip;q=0.2", null, source.length],
+    ["br;q=0,gzip;q=0", null, source.length],
+    ["", null, source.length],
+    ["*;q=0", null, 0],
+  ] as const) {
+    for (const method of ["GET", "HEAD"]) {
+      const response = await fetch(base + worker, { method, headers: { "accept-encoding": accept } });
+      assert.equal(response.headers.get("vary"), "Accept-Encoding");
+      assert.equal(response.headers.get("content-encoding"), encoding, accept);
+      assert.equal(response.status, size ? 200 : 406);
+      if (size) {
+        assert.equal(response.headers.get("content-length"), String(size));
+        assert.match(response.headers.get("content-type")!, /^application\/javascript/);
+        assert.match(response.headers.get("cache-control")!, /immutable/);
+      }
+      assert.equal(await response.text(), size && method === "GET" ? source : "");
+    }
+  }
+  rmSync(join(publicDir, worker + ".br"));
+  const fallback = await fetch(base + worker, { headers: { "accept-encoding": "br, gzip" } });
+  assert.equal(fallback.headers.get("content-encoding"), "gzip");
+  assert.equal(await fallback.text(), source);
+  rmSync(join(publicDir, worker));
+  assert.equal((await fetch(base + worker)).status, 404);
 });

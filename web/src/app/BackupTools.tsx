@@ -3,7 +3,7 @@ import {DownloadOutlined} from '@ant-design/icons';
 import {Alert,Button,Descriptions,Modal,Space,Spin,Tabs,Typography} from '../shared/ui';
 import {api} from '../shared/api';
 import {useI18n} from '../shared/i18n';
-import CodeEditor from '../shared/CodeEditor';
+import {CodeEditor} from '../shared/LazyEditors';
 import type {Resource} from './ops/model';
 
 type Tool={available:boolean;download_url:string;sha256:string|null};

@@ -10,7 +10,8 @@ import {
   type IncomingMessage,
   type ServerResponse,
 } from "node:http";
-import { existsSync, statSync, createReadStream } from "node:fs";
+import { createReadStream } from "node:fs";
+import { fileSize, selectAsset } from "./static-assets.js";
 import { resolve, join, extname, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { pipeline } from "node:stream/promises";
@@ -80,6 +81,8 @@ const root = resolve(fileURLToPath(new URL("../..", import.meta.url)));
 const mime: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
   ".js": "application/javascript; charset=utf-8",
+  ".mjs": "application/javascript; charset=utf-8",
+  ".ttf": "font/ttf",
   ".css": "text/css; charset=utf-8",
   ".svg": "image/svg+xml",
   ".png": "image/png",
@@ -311,28 +314,40 @@ export async function createApp(cfg: Config) {
         res.end();
         return;
       }
-      if (!existsSync(file) || !statSync(file).isFile()) {
+      let size = await fileSize(file);
+      if (size === undefined) {
         if (relative.startsWith("/assets/")) {
           res.writeHead(404, { "cache-control": "no-store" });
           res.end();
           return;
         }
         file = join(publicDir, "index.html");
+        size = await fileSize(file);
       }
-      if (!existsSync(file)) {
+      if (size === undefined) {
         res.writeHead(503, { "content-type": "text/plain" });
         res.end("Web assets are missing; run npm --prefix web run build");
         return;
       }
+      const extension = extname(file);
+      const hashed = /^\/assets\/[^/]+-[A-Za-z0-9_-]{8}\.[^/.]+$/.test(relative);
+      if (hashed && [".js", ".mjs", ".css"].includes(extension)) {
+        res.setHeader("Vary", "Accept-Encoding");
+        const asset = await selectAsset(file, size, req.headers["accept-encoding"]);
+        if (!asset) {
+          res.writeHead(406, { "cache-control": "no-store" });
+          res.end();
+          return;
+        }
+        if (asset.encoding !== "identity") res.setHeader("Content-Encoding", asset.encoding);
+        file = asset.path;
+        size = asset.size;
+      }
       res.writeHead(200, {
-        "content-type": mime[extname(file)] ?? "application/octet-stream",
-        "content-length": statSync(file).size,
-        "cache-control":
-          extname(file) === ".html"
-            ? "no-store"
-            : /^\/assets\/[^/]+-[A-Za-z0-9_-]{8}\.[^/.]+$/.test(relative)
-              ? "public, max-age=31536000, immutable"
-              : "public, max-age=3600",
+        "content-type": mime[extension] ?? "application/octet-stream",
+        "content-length": size,
+        "cache-control": extension === ".html" ? "no-store"
+          : hashed ? "public, max-age=31536000, immutable" : "public, max-age=3600",
         "x-content-type-options": "nosniff",
       });
       if (req.method === "HEAD") {

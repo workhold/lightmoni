@@ -9,7 +9,7 @@ import ApplicationLogoEditor from './ops/ApplicationLogoEditor';
 import CertificateMaterialDrawer from "./ops/CertificateMaterialDrawer";
 import CertificateExecutionDrawer from "./ops/CertificateExecutionDrawer";
 import SystemLogDrawer from "./ops/SystemLogDrawer";
-import {useCallback,useEffect,useMemo,useRef,useState} from 'react';
+import {lazy,Suspense,useCallback,useEffect,useMemo,useRef,useState} from 'react';
 import {useLocation,useNavigate,useSearchParams} from 'react-router-dom';
 import {BarChartOutlined,ControlOutlined,DeleteOutlined,DownloadOutlined,EditOutlined,FileTextOutlined,GlobalOutlined,InfoCircleOutlined,PlayCircleOutlined,PlusOutlined,RedoOutlined,ReloadOutlined,SettingOutlined} from '@ant-design/icons';
 import {Alert,App,Button,Descriptions,Drawer,Empty,Form,Input,InputNumber,Modal,Popconfirm,Select,Space,Spin,Switch,Table,Tabs,Tag,Typography} from '../shared/ui';
@@ -24,7 +24,7 @@ import CatalogDrawer from './ops/CatalogDrawer';
 import InstalledApplications from './ops/InstalledApplications';
 import IconAction from './ops/IconAction';
 import ApplicationUpgradeDialog from './ops/ApplicationUpgradeDialog';
-import ApplicationTerminalDialog from './ops/ApplicationTerminalDialog';
+import {LazyLoadBoundary,LazyLoadFailure} from '../shared/LazyLoadBoundary';
 import WebsiteClusterPolicies from './ops/WebsiteClusterPolicies';
 import WebsiteDomainRoutes from './ops/WebsiteDomainRoutes';
 import DNSRecordsDrawer from './ops/DNSRecordsDrawer';
@@ -38,6 +38,8 @@ import './operations.css';
 
 const pathID=encodeURIComponent;
 const ROUTES:Record<string,ResourceKind>={'/clusters':'cluster','/applications':'application','/websites':'website','/domains':'dns_zone','/certificates':'certificate'};
+
+const ApplicationTerminalDialog=lazy(()=>import('./ops/ApplicationTerminalDialog'));
 
 export default function OperationsPage({user}:{user:User}){
  const {t}=useI18n(),{message}=App.useApp(),[params,setParams]=useSearchParams(),location=useLocation(),navigate=useNavigate();
@@ -240,7 +242,9 @@ export default function OperationsPage({user}:{user:User}){
    if(route){navigate(route+'?resource='+pathID(reference.id));setDeletionReferences(undefined)}
   }}/>}
   {upgradeResource&&<ApplicationUpgradeDialog resource={upgradeResource} onClose={()=>setUpgradeResource(undefined)} onSubmitted={async(resource,warning)=>{setUpgradeResource(undefined);await load(true);setInstallLogID(resource.id);if(warning)void message.warning(warning)}}/>}
-  {terminalResource&&<ApplicationTerminalDialog resource={terminalResource} onClose={()=>setTerminalResource(undefined)}/>}
+  {terminalResource&&<LazyLoadBoundary fallback={<LazyLoadFailure onClose={()=>setTerminalResource(undefined)}/>}>
+   <Suspense fallback={<Spin/>}><ApplicationTerminalDialog resource={terminalResource} onClose={()=>setTerminalResource(undefined)}/></Suspense>
+  </LazyLoadBoundary>}
   {entryManager&&<WebsiteEntriesDrawer open app={openresty} resources={resources} onClose={()=>setEntryManager(false)} onSaved={()=>load(true)} onDetails={()=>{setEntryManager(false);setSelectedID(openresty?.id)}} onAdvanced={()=>{setEntryManager(false);openEditor('application',openresty)}} onMachine={id=>navigate('/machines?machine='+pathID(id))}/>}
   <Modal open={!!trafficResource} title={t('集群流量设置','Cluster traffic settings')} width={760} footer={null} onCancel={()=>{if(!busy)setTrafficResource(undefined)}} styles={{body:{maxHeight:'calc(100dvh - 210px)',overflowY:'auto'}}} destroyOnHidden>
    {trafficError&&<Alert showIcon type="error" title={t('保存失败，输入已保留','Save failed; your input is preserved')} description={formError(trafficError)}/>}

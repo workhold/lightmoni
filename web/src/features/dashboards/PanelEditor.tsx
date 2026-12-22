@@ -3,7 +3,7 @@ import {useMonitoringI18n} from '../monitoring-i18n';
 import {useCallback,useEffect,useMemo,useRef,useState} from 'react';
 import {ArrowLeftOutlined,PlayCircleOutlined,ReloadOutlined,SettingOutlined} from '@ant-design/icons';
 import {Alert,AutoComplete,Button,Checkbox,Collapse,ColorPicker,Drawer,Input,InputNumber,Select,Space,Tabs,Tag,Modal,Segmented,Empty} from '../../shared/ui';
-import SQLInput from '../../shared/SQLInput';
+import {SQLInput} from '../../shared/LazyEditors';
 import {api,post} from '../../shared/api';
 import type {AlertRule} from '../alerts/types';
 import {chartAlertSQL} from './panel-alerts';

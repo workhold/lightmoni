@@ -1,4 +1,3 @@
-export {default as DataPage} from './DataPage';
 import {useEffect,useState} from 'react';
 import {Link,useSearchParams} from 'react-router-dom';
 import {ArrowRightOutlined} from '@ant-design/icons';

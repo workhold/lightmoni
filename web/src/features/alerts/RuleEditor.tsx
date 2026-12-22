@@ -2,7 +2,7 @@ import {useI18n} from '../../shared/i18n';
 import {useEffect,useState} from 'react';
 import {api,post} from '../../shared/api';
 import {Alert,Button,Checkbox,Form,Input,InputNumber,Modal,Select,Space,Tag} from '../../shared/ui';
-import SQLInput from '../../shared/SQLInput';
+import {SQLInput} from '../../shared/LazyEditors';
 import UnitSelect from '../dashboards/UnitSelect';
 import type {CatalogTable,Parameter} from '../../shared/types';
 import {getAlertKinds,getNoDataOptions,type AlertRule,type AlertGroup} from './types';

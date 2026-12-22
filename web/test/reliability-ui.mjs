@@ -215,7 +215,7 @@ test('a dropped submission keeps the message for retry with the same ID', async 
   await send(page, '提交未到达');
   const queued = page.getByLabel('待发送消息');
   await expect(queued.getByText('提交未到达', { exact: true })).toBeVisible({ timeout: 10000 });
-  await queued.getByRole('button', { name: '立即发送' }).click();
+  await queued.getByRole('button', { name: '重试发送' }).click();
   await expect(page.getByText('模型测试答复', { exact: true })).toBeVisible();
   const [first, retry] = attempts.get('提交未到达');
   assert.ok(first);
@@ -242,6 +242,7 @@ test('recovery follows the accepted request through the previous turn and a brow
   const session = seededConversation('已受理断线');
   const page = await open(t, localOrigin, '/assistant');
   await page.getByRole('button', { name: new RegExp(session.title) }).click();
+  await expect(page.getByText('上一轮已完成', { exact: true })).toBeVisible();
   await send(page, '已受理后断线');
   await expect(page.getByText('连接中断，正在恢复…', { exact: true })).toBeVisible();
   await expect(page.getByText('匹配到本轮持久回执', { exact: true })).toBeVisible({ timeout: 10000 });

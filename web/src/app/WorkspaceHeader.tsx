@@ -6,7 +6,7 @@ import {api} from '../shared/api';
 import type {User} from '../shared/types';
 import {useI18n} from '../shared/i18n';
 import InterfacePreferences from '../shared/InterfacePreferences';
-import {UserAvatar} from './PersonalSettings';
+import {UserAvatar} from './UserAvatar';
 import './workspace-header.css';
 
 export default function WorkspaceHeader({user,title,onLoggedOut}:{user:User;title:string;onLoggedOut:()=>void}) {

@@ -7,16 +7,11 @@ import type {User} from '../shared/types';
 import {useI18n} from '../shared/i18n';
 import InterfacePreferences from '../shared/InterfacePreferences';
 import DefaultHomepageSettings from './DefaultHomepageSettings';
+import {UserAvatar} from './UserAvatar';
 import './settings.css';
 
 interface Profile {nickname:string;avatar_url:string;phone:string;email:string;feishu_id:string;dingtalk_id:string;wecom_id:string}
 const adminTabs=['users','login','models','reporting','notifications','directory','retention','alerts'];
-
-export function UserAvatar({user,size=30}:{user:Pick<User,'name'|'nickname'|'avatar_url'>;size?:number}){
- const [failed,setFailed]=useState(false);
- useEffect(()=>setFailed(false),[user.avatar_url]);
- return <span className="lm-avatar" style={{width:size,height:size,fontSize:size>40?26:13}}>{user.avatar_url&&!failed?<img src={user.avatar_url} alt="" onError={()=>setFailed(true)}/>:Array.from(user.nickname||user.name)[0]?.toUpperCase()}</span>;
-}
 
 function ProfileSettings({user,onUserUpdated}:{user:User;onUserUpdated:(user:User)=>void}){
  const {language,t}=useI18n();
