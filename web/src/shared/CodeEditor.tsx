@@ -1,10 +1,5 @@
 import {useRef} from 'react';
-import Editor,{loader} from '@monaco-editor/react';
-import * as monaco from 'monaco-editor/editor/editor.api.js';
-import EditorWorker from 'monaco-editor/editor/editor.worker.js?worker';
-import 'monaco-editor/editor/contrib/find/browser/findController.js';
-import 'monaco-editor/editor/contrib/folding/browser/folding.js';
-import 'monaco-editor/editor/contrib/bracketMatching/browser/bracketMatching.js';
+import {Editor,monaco} from './monaco';
 import 'monaco-editor/languages/definitions/yaml/register.js';
 import 'monaco-editor/languages/definitions/shell/register.js';
 import 'monaco-editor/languages/definitions/javascript/register.js';
@@ -20,9 +15,6 @@ import {useAppearance} from './appearance';
 import {ConfigProvider} from './ui';
 import './code-editor.css';
 
-const scope=globalThis as typeof globalThis&{MonacoEnvironment?:{getWorker:()=>Worker}};
-scope.MonacoEnvironment={getWorker:()=>new EditorWorker()};
-loader.config({monaco});
 // Syntax tokens only: no remote schema, language server, CDN or telemetry.
 monaco.languages.register({id:'lightmoni-json'});
 monaco.languages.setMonarchTokensProvider('lightmoni-json',{tokenizer:{root:[[/"(?:[^"\\]|\\.)*"(?=\s*:)/,'key'],[/"(?:[^"\\]|\\.)*"/,'string'],[/\b(?:true|false|null)\b/,'keyword'],[/-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/,'number'],[/[{}\[\]]/,'delimiter.bracket']]}});

@@ -1,5 +1,9 @@
 type PageLoader=()=>Promise<unknown>;
 
+export const loadDataPage=()=>import('./DataPage');
+export const loadPersonalSettings=()=>import('./PersonalSettings');
+export const loadApplicationMonitoring=()=>import('./ApplicationMonitoring');
+export const loadWebsiteMonitoring=()=>import('./WebsiteMonitoring');
 export const loadMcpAccessPage=()=>import('./McpAccessPage');
 export const loadAdminPage=()=>import('./AdminPage');
 export const loadHostMonitoring=()=>import('./HostMonitoring');
@@ -17,9 +21,13 @@ export const loadDataManagementPage=()=>import('./DataManagementPage');
 export const loadConnectionCredentialsPage=()=>import('./ConnectionCredentialsPage');
 
 const dynamicPageLoaders:[RegExp,PageLoader][]=[
+ [/^\/applications\/[^/]+\/monitoring$/,loadApplicationMonitoring],
+ [/^\/websites\/[^/]+\/monitoring$/,loadWebsiteMonitoring],
  [/^\/machines\/[^/]+\/monitoring$/,loadHostMonitoring],
 ];
 const pageLoaders:Record<string,PageLoader>={
+ '/settings':loadPersonalSettings,
+ '/data':loadDataPage,
  '/mcp-access':loadMcpAccessPage,
  '/mcp/authorize':loadMcpAccessPage,
  '/admin':loadAdminPage,
@@ -43,14 +51,8 @@ const pageLoaders:Record<string,PageLoader>={
 };
 
 export function preloadRoute(path:string):void{
+ if((navigator as Navigator&{connection?:{saveData?:boolean}}).connection?.saveData)return;
  const target=path.split('?')[0];
  const loader=dynamicPageLoaders.find(([pattern])=>pattern.test(target))?.[1]??pageLoaders[target]??Object.entries(pageLoaders).find(([key])=>target.startsWith(key+'/'))?.[1];
  if(loader)void loader().catch(()=>{});
-}
-
-export function schedulePreloadAllRoutes():()=>void{
- if((navigator as Navigator&{connection?:{saveData?:boolean}}).connection?.saveData)return()=>{};
- const start=()=>{void(async()=>{for(const load of new Set([...Object.values(pageLoaders),...dynamicPageLoaders.map(([,load])=>load)]))try{await load()}catch{}})()};
- if(typeof window.requestIdleCallback==='function'){const id=window.requestIdleCallback(start,{timeout:3000});return()=>window.cancelIdleCallback(id)}
- const timer=window.setTimeout(start,1500);return()=>window.clearTimeout(timer);
 }

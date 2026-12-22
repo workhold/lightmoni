@@ -4,7 +4,6 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomBytes, randomUUID } from "node:crypto";
-import { createLightMoni } from "@lightmoni/sdk";
 import { createAgent } from "../src/agent/agent.js";
 import { defaultConfig } from "../src/agent/config.js";
 
@@ -56,26 +55,18 @@ test(
       endpoint: base!,
       control_credential: controlCredential!,
       data_credential: dataCredential!,
-      local_token: "fixture-local-token",
+      local_token: randomBytes(24).toString("hex"),
       data_dir: directory,
       min_free_bytes: 0,
       collect_interval_seconds: 3600,
     };
-    let agent = createAgent(config),
-      client: ReturnType<typeof createLightMoni> | undefined;
-      try {
+    let agent = createAgent(config);
+    try {
       const address = await agent.listen(),
         endpoint = "http://127.0.0.1:" + (address as any).port;
       assert.equal((await fetch(endpoint + "/status")).status, 401);
-      client = createLightMoni({
-        service: table,
-        table,
-        endpoint,
-        key: config.local_token,
-        selfTelemetry: false,
-        remoteConfig: false,
-        intervalMs: 3600000,
-      });
+      assert.equal((await fetch(endpoint + "/v1/logs", { method: "POST" })).status, 404);
+      const client = agent.sdk.withTable(table);
       client.counter("node_migration_total").add(9007199254740993n);
       await client.withSpan("qa-agent-operation", async (scoped) =>
         scoped.log("info", "node agent live fixture", {
@@ -86,8 +77,6 @@ test(
       assert.equal(agent.queue.stats().queue_batches, 3);
       const identity = { ...agent.identity },
         first = agent.queue.next()!;
-      await client.shutdown();
-      client = undefined;
       await agent.close();
       agent = createAgent(config);
       assert.deepEqual(agent.identity, identity);
@@ -137,9 +126,7 @@ test(
       assert.match(frames[1][1], /^[a-f0-9]{32}$/);
       assert.equal(frames[1][1], frames[2][1]);
     } finally {
-      await client?.shutdown();
       await agent.close();
-      rmSync(directory, { recursive: true, force: true });
     }
   },
 );

@@ -242,7 +242,7 @@ cd runtime
 LIGHTMONI_DOMAINS_URL=http://127.0.0.1:18885 node --import tsx --test test/domains-live.test.ts test/agent-live.test.ts
 ```
 
-可通过 `LIGHTMONI_DOMAINS_USER` / `LIGHTMONI_DOMAINS_PASSWORD` 指定隔离测试账号。域联调覆盖真实 OTLP 入库、日志、Trace、大盘、SQL 告警和本地 Webhook；节点联调覆盖 SDK → Agent 磁盘队列 → 中心和重启补传。当前发布语言使用 `python3 scripts/test-sdks.py`；Docker 齐备时可用 `--docker`。四语言原生测试和周期专项验收见[验收记录](docs/evidence/metric-periods/README.md)。`python3 scripts/demo-smoke.py` 是保留的历史 Go/Node 业务示例检查，需要额外准备 Go 工具链。
+可通过 `LIGHTMONI_DOMAINS_USER` / `LIGHTMONI_DOMAINS_PASSWORD` 指定隔离测试账号。域联调覆盖真实 OTLP 入库、日志、Trace、大盘、SQL 告警和本地 Webhook；节点联调覆盖 Agent 内置 SDK → 磁盘队列 → 中心和重启补传，另需通过运行时环境提供隔离登记节点的 `LIGHTMONI_AGENT_LIVE_ID`、`LIGHTMONI_AGENT_LIVE_CONTROL_CREDENTIAL`、`LIGHTMONI_AGENT_LIVE_DATA_CREDENTIAL`。业务 SDK 直接上报中心。当前发布语言使用 `python3 scripts/test-sdks.py`；Docker 齐备时可用 `--docker`。四语言原生测试和周期专项验收见[验收记录](docs/evidence/metric-periods/README.md)。`python3 scripts/demo-smoke.py` 是保留的历史 Go/Node 业务示例检查，需要额外准备 Go 工具链。
 
 当前首次发布基线与 Docker 双架构验收见 [SDD081](specs/081-prerelease-cleanup/validation.md)。早期运行时迁移证据保留在 [SDD007](specs/007-node-runtime-migration/quickstart.md)，不作为当前发布状态。
 

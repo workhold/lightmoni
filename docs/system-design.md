@@ -2896,6 +2896,8 @@ flowchart LR
 
 中心对主 HTML 和 SPA 回退发送 `Cache-Control: no-store`；Vite 构建的 `/assets/` 内容哈希 URL 使用一年 `immutable`，每次构建由新 HTML 引用变更后的 URL。未版本化静态文件使用一小时有界缓存；缺失的构建资源返回 404，不回退为 HTML。API 的鉴权和缓存头沿用各自契约。规格、接口、任务与验收见 [SDD131](../specs/131-panel-responsive/spec.md)；本章与第 107 章在同一 PR 同步到 [Doca 系统设计基线](https://doca.heyphp.com/#/r/2902a80f-c592-414e-9aed-64fe19f2ed53) 并回读原生图块。
 
+[SDD 250](../specs/250-local-platform-health/spec.md) 调整页面加载与传输。Vite 构建后为至少 1 KiB 的哈希脚本、模块 Worker 和样式保留体积更小的 Brotli 与 gzip 副本。中心按 Accept-Encoding 权重选择现有副本或原文件，响应声明 Vary，GET 与 HEAD 使用同一表示的长度及原资源 MIME。浏览器访问目标页面时加载模块，侧栏悬停或聚焦可提前加载，节流模式跳过预取。登录后不再全量预取。文件与 SQL 编辑器按需加载，共用 Monaco 服务初始化。页面模块失效时工作台导航可继续使用。
+
 ## 134. 应用状态、仓库阻塞与 Agent 有界补传（SDD134）
 
 ### 134.1 应用状态证据

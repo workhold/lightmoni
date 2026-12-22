@@ -12,8 +12,6 @@
 .lm-profile-fields .ant-form-item{min-width:0}
 .lm-profile-avatar-row{display:flex;align-items:center;gap:20px;margin:8px 0 24px}
 .lm-profile-avatar-row .lm-settings-hint{margin:8px 0 0}
-.lm-avatar{flex-shrink:0;overflow:hidden}
-.lm-avatar img{width:100%;height:100%;object-fit:cover}
 .lm-account-bindings,.lm-model-settings{max-width:900px}
 .lm-account-binding{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:16px 0;border-top:1px solid var(--lm-border)}
 .lm-sidebar-profile{display:flex;align-items:center;gap:10px;min-width:0;color:inherit;text-decoration:none;flex:1;border-radius:4px}

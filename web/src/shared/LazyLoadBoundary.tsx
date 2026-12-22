@@ -2,10 +2,13 @@ import {Component,type ReactNode} from 'react';
 import {Alert,Button,Space} from './ui';
 import {useI18n} from './i18n';
 
-export class LazyLoadBoundary extends Component<{children:ReactNode;fallback:ReactNode},{failed:boolean}>{
+export class LazyLoadBoundary extends Component<{children:ReactNode;fallback:ReactNode;resetKey?:string},{failed:boolean}>{
  state={failed:false};
  // React.lazy keeps a rejected import; a page reload picks up the latest HTML and asset hashes.
  static getDerivedStateFromError(){return {failed:true}}
+ componentDidUpdate(previous:Readonly<{resetKey?:string}>){
+  if(this.state.failed&&previous.resetKey!==this.props.resetKey)this.setState({failed:false});
+ }
  render(){return this.state.failed?this.props.fallback:this.props.children}
 }
 

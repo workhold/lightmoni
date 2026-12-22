@@ -3,7 +3,7 @@ import {useMonitoringI18n} from '../monitoring-i18n';
 import {useState} from 'react';
 import {ArrowDownOutlined,ArrowUpOutlined,DeleteOutlined,PlusOutlined} from '@ant-design/icons';
 import {Alert,Button,Checkbox,Drawer,Empty,Input,Select,Space,Table,Tabs,Tag} from '../../shared/ui';
-import SQLInput from '../../shared/SQLInput';
+import {SQLInput} from '../../shared/LazyEditors';
 import {post} from '../../shared/api';
 import type {CatalogTable,QueryResponse} from '../../shared/types';
 import {bindQueries,resolveRange,variableOrder,type Dashboard,type Variable,type Values} from './model';

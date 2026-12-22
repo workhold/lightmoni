@@ -20,7 +20,7 @@ import type { Agent, Machine, Resource, ResourceKind } from "./model";
 import ClusterFields, {ApplicationPlacement, ClusterManagementLink, type QuickCreate} from "./ClusterFields";
 import WebsiteFields from "./WebsiteFields";
 import RegistryCredentialSelect from './RegistryCredentialSelect';
-import CodeEditor from '../../shared/CodeEditor';
+import {CodeEditor} from '../../shared/LazyEditors';
 
 type Props = {
   kind: ResourceKind;

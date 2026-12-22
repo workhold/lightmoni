@@ -1,4 +1,4 @@
-import CodeEditor from '../../shared/CodeEditor';
+import {CodeEditor} from '../../shared/LazyEditors';
 import {useEffect,useRef,useState} from 'react';
 import {Alert,Button,Form,Typography} from '../../shared/ui';
 import {api} from '../../shared/api';

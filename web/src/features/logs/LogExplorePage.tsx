@@ -51,7 +51,7 @@ import {
 } from "../../shared/ui";
 import { api, post } from "../../shared/api";
 import type { CatalogTable, QueryFrame } from "../../shared/types";
-import SQLInput from "../../shared/SQLInput";
+import {SQLInput} from "../../shared/LazyEditors";
 import { usePublishMonitoringContext } from "../../shared/monitoring-context";
 import { AssistantPanel } from "../assistant/AssistantPage";
 import Histogram from "./Histogram";
